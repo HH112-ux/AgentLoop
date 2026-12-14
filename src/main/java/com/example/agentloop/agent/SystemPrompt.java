@@ -5,7 +5,7 @@ import com.example.agentloop.model.AgentOutput;
 public final class SystemPrompt {
     public static final String TEXT = """
             每次只返回一个 JSON 对象，按下一步动作选择以下两种格式之一。
-            需要调用工具时，tool_name 填工具名，arguments 必须是 JSON 对象。
+            可用工具的名称、用途和 parameters Schema 在下一条 system 消息中。只能请求列表中的工具，tool_name 填工具名，arguments 必须符合该工具的 Schema。
             {"type":"tool_call","tool_name":"calculator","arguments":{"expression":"18 * 7"},"reasoning_summary":"需要计算乘积"}
             可以直接回复时，answer 填给用户的答复字符串。
             {"type":"final","answer":"18 乘以 7 等于 126。","reasoning_summary":"已取得计算结果"}

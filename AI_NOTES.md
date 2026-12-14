@@ -123,3 +123,25 @@ A 的摘要更新按顺序绑定 `['A 只摘要第一轮', 2, 'Alice', A, 2, 2]`
 **事务从哪里开始**　`springCallsTheModelOutsideTransactionsOnBothAttempts` 从 Spring 容器取得 Runtime，测试入口和两次调用 Fake 前都断言实际事务状态为 `false`。解析出 `FinalAnswer` 后，`SessionService.saveTurn` 和最终轨迹在同一短事务里提交。`rollsBackTheTurnIfTheFinalTraceCannotBeSaved` 用 SQLite 触发器中止最终轨迹插入，查询确认问答一起回滚，先前写入的 `$.answer` 轨迹仍在。[SessionService](src/main/java/com/example/agentloop/session/SessionService.java) · [事务测试](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
 
 **第 04 步验证结果**　JDK 21.0.10、Maven 3.9.16。先写测试时，`AgentRuntime`、`ContextBuilder` 等类型尚缺，测试编译失败。补齐实现后，`mvn -o -Dtest=AgentRuntimeTest test` 通过 10 项，`mvn -o test` 通过全部 49 项，失败、错误、跳过各 0 项。
+
+## 第 05 步 · 怎样证明工具声明和实参校验共用一份 Schema
+
+**实际提示词**
+
+我担心给模型看的工具说明和本地执行规则慢慢变得不一致。我希望每个工具只维护一份 Schema，新增工具时也能复用现有循环。
+
+定义 Tool 接口，提供 name()、description()、parametersSchema() 和 execute(JsonNode arguments, ExecutionContext context)。Spring 通过构造器注入 `List<Tool>`。ToolRegistry 按名称建立只读索引，启动时报告重名，并生成模型可见的工具列表。ToolExecutor 用 NetworkNT JSON Schema Validator 校验同一份 Schema，通过后再执行工具。用 ToolResult 统一表示状态、数据、简短错误和截断标记。未知工具、校验失败、执行异常各有明确的错误码。限制返回模型的结果长度，截断后仍能解析为合法 JSON。在 tool.impl 下实现 CalculatorTool 和 SearchTool。calculator 接受 expression，用白名单语法解析数字、括号、正负号和四则运算，限制表达式长度、嵌套深度及数值范围，说明除法的精度规则。search 接受 query，查询固定本地数据，命中和空结果都返回 items 列表。准备一条标明为模拟数据的天气记录，供双窗口用例调用。用 JUnit 5 覆盖重名、18 * 7、运算优先级、除零、不支持的表达式、搜索命中与空结果、未知工具、参数错误、工具抛异常和超长结果。在 ToolRegistryTest 或 ToolExecutorTest 中用 Mockito 的 never() 验证参数错误时 execute 调用次数为零。
+
+**AI 协助实现**　按每个工具只维护一份 Schema 的要求，编写工具接口、注册表、执行器、结果类型、计算器、本地搜索和测试。Spring 将所有 `Tool` Bean 注入注册表。注册表按名称排序，遇到重名就报告冲突名称，启动时为每个工具生成 NetworkNT Draft 7 校验器和模型可见的定义。`ContextBuilder` 把工具列表放在系统提示之后。本步通过 `ToolExecutor.execute` 验证分发，`AgentRuntime` 收到 `ToolCall` 时仍以 `tools_unavailable` 结束，执行与结果回传安排在第 07 步。[Tool](src/main/java/com/example/agentloop/tool/Tool.java) · [ToolRegistry](src/main/java/com/example/agentloop/tool/ToolRegistry.java) · [ContextBuilder](src/main/java/com/example/agentloop/agent/ContextBuilder.java)
+
+**注册后修改原始 Schema，哪一端会受影响**　`usesOneSchemaSnapshotForTheModelAndTheExecutor` 给测试工具 `weigh` 声明 `unit` 只能是 `kg`，注册后把原始节点改成 `lb`。模型定义中仍是 `kg`，提交 `lb` 得到 `schema_validation_failed`，提交 `kg` 执行一次并收到原来的 `ExecutionContext`。`verify(tool).parametersSchema()` 确认注册和两次分发合计只读取一次。`includesRegisteredToolDefinitionsImmediatelyAfterTheSystemPrompt` 解析 Fake 收到的第二条消息，逐个核对工具名、说明和完整参数 Schema，每个工具恰好出现一次。[ToolRegistryTest](src/test/java/com/example/agentloop/tool/ToolRegistryTest.java) · [AgentRuntimeTest](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
+
+**错误发生在哪一步**　`schemaErrorsDoNotEnterTheToolImplementation` 用 Mockito 观察实际计算器。缺少 `expression`、传入数字 `18`、传入空字符串或多传字段时，`verify(tool, never()).execute(any(), any())` 均通过。未知名称返回 `unknown_tool`。工具抛异常时，初版会把内部异常原文发给模型，改为返回 `tool_execution_failed` 和固定短提示后，`reportsExceptionsThrownByTools` 通过。[ToolExecutor](src/main/java/com/example/agentloop/tool/ToolExecutor.java) · [ToolExecutorTest](src/test/java/com/example/agentloop/tool/ToolExecutorTest.java)
+
+**计算器在哪一步拒绝越界值**　`18 * 7` 得到数值 `126`，`2 + 3 * 4` 得到 `14`。表达式上限为 256 个字符，括号最多 32 层。字面量和每一步计算结果的绝对值都限于 `10^12`，所以 `1000000000000 + 1 - 1` 在加法后就返回 `invalid_expression`。除零、函数调用和指数写法也返回该错误码。除法使用 `BigDecimal` 的 `DECIMAL128`，最多 34 位有效数字，恰好居中时向偶数舍入。工具说明从相同的计算常量生成。[CalculatorTool](src/main/java/com/example/agentloop/tool/impl/CalculatorTool.java)
+
+**天气记录为什么没命中**　初版把“上海 周五 天气”当成连续子串，得到 0 条。改为按空白拆词，要求每个词都出现在同一条资料的标题或正文中。`returnsSearchMatchesAndAnItemsArrayForNoMatches` 复测命中一条带 `simulated=true` 和雨伞建议的模拟天气记录，“上海 月球基地”返回空的 `items` 数组。[SearchTool](src/main/java/com/example/agentloop/tool/impl/SearchTool.java)
+
+**截断后还保留哪些字段**　初版截短错误提示时漏标 `truncated`，还可能切开 `𠮷` 的代理对，或在转义后超限时把错误结果的 `data` 改成字符串。修正后按完整 JSON 的序列化长度选取安全前缀，默认上限 2048 个 UTF-16 代码单元，错误正文另限 120 个。超长成功数据改为文本预览，错误保留错误码和 `data=null`。测试把上限降到 256，加入引号、换行、反斜杠和 `𠮷`，用 Jackson 重新解析并检查长度、代理对与截断标记。[ToolResult](src/main/java/com/example/agentloop/tool/ToolResult.java) · [截断测试](src/test/java/com/example/agentloop/tool/ToolExecutorTest.java)
+
+**第 05 步验证结果**　JDK 21.0.10、Maven 3.9.16。修正 Java 泛型推断和测试文本块的编译错误后，Spring 启动时因 `ToolExecutor` 的两个构造器缺少注入标记而失败。为默认构造路径标注 `@Autowired` 后容器启动通过。`mvn -o -Dtest=ToolRegistryTest,ToolExecutorTest,AgentRuntimeTest test` 通过 28 项，其中注册表 3 项、执行器 14 项、运行时 11 项。`mvn -o test` 通过全部 67 项，失败、错误、跳过各 0 项。

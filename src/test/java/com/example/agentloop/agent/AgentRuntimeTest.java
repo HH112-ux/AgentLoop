@@ -9,6 +9,10 @@ import com.example.agentloop.repository.TraceRepository.Step;
 import com.example.agentloop.session.SessionAccessException;
 import com.example.agentloop.session.SessionService;
 import com.example.agentloop.session.StoredMessage;
+import com.example.agentloop.tool.Tool;
+import com.example.agentloop.tool.ToolRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -41,7 +45,6 @@ class AgentRuntimeTest {
             {"type":"final","answer":"记住了。","reasoning_summary":"已收到消息"}
             """;
     private static final ChatMessage SYSTEM = new ChatMessage("system", SystemPrompt.TEXT);
-    private static final ChatMessage TOOLS = new ChatMessage("system", "可用工具：[]");
     private static final ChatMessage INTERVIEW = new ChatMessage("user", "我周五面试");
     private static final ChatMessage REPLY = new ChatMessage("assistant", "记住了。");
 
@@ -56,6 +59,7 @@ class AgentRuntimeTest {
     @Autowired SessionService sessions;
     @Autowired ContextBuilder contextBuilder;
     @Autowired OutputParser parser;
+    @Autowired ToolRegistry toolRegistry;
     @Autowired TraceRepository traces;
     @Autowired TransactionTemplate transactions;
     private String sessionId;
@@ -74,11 +78,34 @@ class AgentRuntimeTest {
         FakeLlmClient fake = new FakeLlmClient(ACK);
         RunResult result = runtime(fake).run("Alice", sessionId, INTERVIEW.content());
 
-        assertThat(fake.snapshots()).containsExactly(List.of(SYSTEM, TOOLS, INTERVIEW));
+        assertThat(fake.snapshots()).containsExactly(List.of(SYSTEM, toolDefinitionsMessage(), INTERVIEW));
         assertSavedTurn(result);
         assertThat(traces.findByRun("Alice", sessionId, result.runId()))
                 .containsExactly(new Step(1, "ok", null, "final"));
         assertThat(traces.findByRun("Bob", sessionId, result.runId())).isEmpty();
+    }
+
+    @Test
+    void includesRegisteredToolDefinitionsImmediatelyAfterTheSystemPrompt(@Autowired ObjectMapper mapper,
+                                                                          @Autowired List<Tool> tools) throws Exception {
+        FakeLlmClient fake = new FakeLlmClient(ACK);
+
+        runtime(fake).run("Alice", sessionId, INTERVIEW.content());
+
+        List<ChatMessage> request = fake.snapshots().getFirst();
+        assertThat(request).containsExactly(SYSTEM, toolDefinitionsMessage(), INTERVIEW);
+        String content = request.get(1).content();
+        JsonNode definitions = mapper.readTree(content.substring("可用工具：".length()));
+        assertThat(definitions.isArray()).isTrue();
+        assertThat(definitions).hasSize(tools.size());
+        assertThat(tools).extracting(Tool::name).contains("calculator", "search");
+        for (Tool tool : tools) {
+            assertThat(definitions).filteredOn(item -> item.path("name").asText().equals(tool.name()))
+                    .singleElement().satisfies(item -> {
+                        assertThat(item.path("description").asText()).isEqualTo(tool.description());
+                        assertThat(item.path("parameters")).isEqualTo(tool.parametersSchema());
+                    });
+        }
     }
 
     @Test
@@ -88,7 +115,7 @@ class AgentRuntimeTest {
 
         List<List<ChatMessage>> calls = fake.snapshots();
         assertThat(calls).hasSize(2);
-        assertThat(calls.getFirst()).containsExactly(SYSTEM, TOOLS, INTERVIEW);
+        assertThat(calls.getFirst()).containsExactly(SYSTEM, toolDefinitionsMessage(), INTERVIEW);
         List<ChatMessage> retry = calls.getLast();
         assertThat(retry).hasSize(calls.getFirst().size() + 1);
         assertThat(retry.subList(0, retry.size() - 1)).isEqualTo(calls.getFirst());
@@ -146,7 +173,7 @@ class AgentRuntimeTest {
 
         assertThat(fake.snapshots()).hasSize(2);
         assertThat(fake.snapshots().get(1)).containsExactly(
-                SYSTEM, TOOLS, INTERVIEW, REPLY, new ChatMessage("user", "我哪天面试"));
+                SYSTEM, toolDefinitionsMessage(), INTERVIEW, REPLY, new ChatMessage("user", "我哪天面试"));
         assertThat(second.answer()).isEqualTo("周五。");
         assertThat(second.runId()).isNotEqualTo(first.runId());
         assertThat(sessions.history("Alice", sessionId)).extracting(StoredMessage::runId)
@@ -166,7 +193,7 @@ class AgentRuntimeTest {
         FakeLlmClient fake = new FakeLlmClient(ACK);
         runtime(fake).run("Alice", sessionId, "我哪天面试");
 
-        assertThat(fake.snapshots().getFirst()).containsExactly(SYSTEM, TOOLS,
+        assertThat(fake.snapshots().getFirst()).containsExactly(SYSTEM, toolDefinitionsMessage(),
                 new ChatMessage("system", "会话摘要：准备面试"), INTERVIEW, REPLY, new ChatMessage("user", "我哪天面试"));
     }
 
@@ -179,7 +206,8 @@ class AgentRuntimeTest {
         runtime(fake).run("Alice", sessionId, "继续");
 
         List<ChatMessage> request = fake.snapshots().getFirst();
-        assertThat(request).hasSize(23).startsWith(SYSTEM, TOOLS).endsWith(new ChatMessage("user", "继续"));
+        assertThat(request).hasSize(23).startsWith(SYSTEM, toolDefinitionsMessage())
+                .endsWith(new ChatMessage("user", "继续"));
         for (int i = 2; i <= 11; i++) {
             assertThat(request.get(2 * i - 2)).isEqualTo(new ChatMessage("user", "问题" + i));
             assertThat(request.get(2 * i - 1)).isEqualTo(new ChatMessage("assistant", "答复" + i));
@@ -222,6 +250,10 @@ class AgentRuntimeTest {
         List<StoredMessage> history = sessions.history("Alice", sessionId);
         assertThat(history).extracting(StoredMessage::message).containsExactly(INTERVIEW, REPLY);
         assertThat(history).extracting(StoredMessage::runId).containsExactly(result.runId(), result.runId());
+    }
+
+    private ChatMessage toolDefinitionsMessage() {
+        return new ChatMessage("system", "可用工具：" + toolRegistry.modelDefinitionsJson());
     }
 
     @TestConfiguration(proxyBeanMethods = false)
