@@ -3,6 +3,7 @@ package com.example.agentloop.agent;
 import com.example.agentloop.llm.FakeLlmClient;
 import com.example.agentloop.llm.LlmClient;
 import com.example.agentloop.model.ChatMessage;
+import com.example.agentloop.model.ToolCall;
 import com.example.agentloop.repository.MessageRepository;
 import com.example.agentloop.repository.TraceRepository;
 import com.example.agentloop.repository.TraceRepository.Step;
@@ -10,12 +11,16 @@ import com.example.agentloop.session.SessionAccessException;
 import com.example.agentloop.session.SessionService;
 import com.example.agentloop.session.StoredMessage;
 import com.example.agentloop.tool.Tool;
+import com.example.agentloop.tool.ToolExecutor;
 import com.example.agentloop.tool.ToolRegistry;
+import com.example.agentloop.tool.ToolResult;
+import com.example.agentloop.tool.impl.TodoTool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -25,15 +30,21 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @DirtiesContext
@@ -60,6 +71,8 @@ class AgentRuntimeTest {
     @Autowired ContextBuilder contextBuilder;
     @Autowired OutputParser parser;
     @Autowired ToolRegistry toolRegistry;
+    @Autowired ToolExecutor toolExecutor;
+    @MockitoSpyBean TodoTool todo;
     @Autowired TraceRepository traces;
     @Autowired TransactionTemplate transactions;
     private String sessionId;
@@ -70,7 +83,7 @@ class AgentRuntimeTest {
     }
 
     private AgentRuntime runtime(FakeLlmClient fake) {
-        return new AgentRuntime(fake, parser, contextBuilder, sessions, traces, transactions);
+        return new AgentRuntime(fake, parser, contextBuilder, sessions, traces, transactions, toolExecutor);
     }
 
     @Test
@@ -98,7 +111,7 @@ class AgentRuntimeTest {
         JsonNode definitions = mapper.readTree(content.substring("可用工具：".length()));
         assertThat(definitions.isArray()).isTrue();
         assertThat(definitions).hasSize(tools.size());
-        assertThat(tools).extracting(Tool::name).contains("calculator", "search");
+        assertThat(tools).extracting(Tool::name).contains("calculator", "search", "todo");
         for (Tool tool : tools) {
             assertThat(definitions).filteredOn(item -> item.path("name").asText().equals(tool.name()))
                     .singleElement().satisfies(item -> {
@@ -106,6 +119,28 @@ class AgentRuntimeTest {
                         assertThat(item.path("parameters")).isEqualTo(tool.parametersSchema());
                     });
         }
+    }
+
+    @Test
+    void passesTheVerifiedSessionSeparatelyFromTodoArguments(@Autowired AgentRuntime runtime) {
+        ToolCall call = assertInstanceOf(ToolCall.class, parser.parse("""
+                {"type":"tool_call","tool_name":"todo","arguments":{"action":"add","title":"复核 130"},
+                 "reasoning_summary":"记录待办"}
+                """));
+        assertThrows(SessionAccessException.class, () -> runtime.executeTool("Bob", sessionId, call));
+        verify(todo, never()).execute(any(), any());
+
+        ToolResult added = runtime.executeTool("Alice", sessionId, call);
+        assertThat(added.status()).isEqualTo("success");
+        ArgumentCaptor<JsonNode> arguments = ArgumentCaptor.forClass(JsonNode.class);
+        ArgumentCaptor<ExecutionContext> context = ArgumentCaptor.forClass(ExecutionContext.class);
+        verify(todo).execute(arguments.capture(), context.capture());
+        assertThat(arguments.getValue()).isEqualTo(call.arguments());
+        assertThat(arguments.getValue().properties()).extracting(Map.Entry::getKey)
+                .containsExactlyInAnyOrder("action", "title");
+        assertThat(context.getValue().userId()).isEqualTo("Alice");
+        assertThat(context.getValue().sessionId()).isEqualTo(sessionId);
+        assertThat(context.getValue().runId()).isNotBlank();
     }
 
     @Test

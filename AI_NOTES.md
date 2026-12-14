@@ -145,3 +145,21 @@ A 的摘要更新按顺序绑定 `['A 只摘要第一轮', 2, 'Alice', A, 2, 2]`
 **截断后还保留哪些字段**　初版截短错误提示时漏标 `truncated`，还可能切开 `𠮷` 的代理对，或在转义后超限时把错误结果的 `data` 改成字符串。修正后按完整 JSON 的序列化长度选取安全前缀，默认上限 2048 个 UTF-16 代码单元，错误正文另限 120 个。超长成功数据改为文本预览，错误保留错误码和 `data=null`。测试把上限降到 256，加入引号、换行、反斜杠和 `𠮷`，用 Jackson 重新解析并检查长度、代理对与截断标记。[ToolResult](src/main/java/com/example/agentloop/tool/ToolResult.java) · [截断测试](src/test/java/com/example/agentloop/tool/ToolExecutorTest.java)
 
 **第 05 步验证结果**　JDK 21.0.10、Maven 3.9.16。修正 Java 泛型推断和测试文本块的编译错误后，Spring 启动时因 `ToolExecutor` 的两个构造器缺少注入标记而失败。为默认构造路径标注 `@Autowired` 后容器启动通过。`mvn -o -Dtest=ToolRegistryTest,ToolExecutorTest,AgentRuntimeTest test` 通过 28 项，其中注册表 3 项、执行器 14 项、运行时 11 项。`mvn -o test` 通过全部 67 项，失败、错误、跳过各 0 项。
+
+## 第 06 步 · 怎样确认只有当前窗口能完成待办
+
+**实际提示词**
+
+待办会写数据库。我希望模型只决定做什么，当前请求属于哪个用户、哪个窗口，由 Runtime 在校验 Session 后传给工具。
+
+实现 TodoTool、TodoRepository 和对应的 schema.sql 表定义。todo 的 action 支持 add、list、complete。add 需要 title，complete 需要 todo_id，list 只查当前 Session。用 JSON Schema 约束各动作的必需字段和额外字段。userId、sessionId 从 ExecutionContext 读取，模型在参数中提供归属字段时返回校验错误。用 JdbcTemplate 实现参数化读写。完成待办时在同一条 UPDATE 中限定 user_id、session_id 和待办 ID，检查受影响的行数。给重复完成定义一个明确、可重复验证的返回结果。在 TodoToolTest 中使用临时 SQLite。Alice 在 A 添加「复核 130」后能查到，B 和 Bob 的 C 都应返回空列表，按该条待办 ID 更新时影响行数为零。回到 A 完成后，重新打开数据库确认状态。覆盖缺字段、额外归属字段和重复完成。请展示模型可见的 todo Schema，再展示实际执行函数的入参，让我看清业务参数和会话信息各自来自哪里。
+
+**AI 协助实现**　按窗口隔离要求编写 `TodoTool`、`TodoRepository`、SQLite 表和测试。`AgentRuntime.executeTool` 接收单次已解析的 `ToolCall`，通过 `SessionService.requireOwned` 校验会话后构造 `ExecutionContext`，交给已有的 `ToolExecutor` 校验实参并分发。`TodoTool.execute` 用 Spring 短事务处理一次动作。聊天中的工具执行和结果回传安排在第 07 步。[AgentRuntime](src/main/java/com/example/agentloop/agent/AgentRuntime.java) · [TodoTool](src/main/java/com/example/agentloop/tool/impl/TodoTool.java) · [表结构](src/main/resources/schema.sql)
+
+**谁能指定待办的归属**　`passesTheVerifiedSessionSeparatelyFromTodoArguments` 对同一条新增请求先传 Bob 和 Alice 的窗口 ID，校验失败，工具调用次数为 0。改用 Alice 后，Mockito 捕获的第一个参数只有 `action=add` 和 `title=复核 130`，第二个参数携带 Alice、当前窗口 ID 和本次生成的 `runId`。模型看到的 Schema 用 `oneOf` 分别限定三个动作，每个分支都关闭额外字段。`rejectsOwnershipArgumentsOnEveryActionWithoutChangingData` 给三个动作分别加入驼峰或下划线形式的用户、会话、运行 ID，18 种组合均返回 `schema_validation_failed`，库中仍只有最初的一条未完成待办。[运行时实参测试](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java) · [TodoToolTest](src/test/java/com/example/agentloop/tool/impl/TodoToolTest.java)
+
+**更新 0 行时怎样识别重复完成**　`complete` 在同一条 `UPDATE` 中限定 `user_id`、`session_id`、`todo_id` 和 `completed = 0`。`scopesReadsAndUpdatesToOneWindowAcrossRestart` 验证 Alice 的 B 和 Bob 的 C 列表均为空，用 A 的 ID 更新都影响 0 行。此时只在请求所属窗口查询完成状态，跨窗口和不存在的 ID 统一返回 `todo_not_found`。A 首次完成返回 `already_completed=false`。关闭 Spring 容器并用同一临时文件重启后，A 读到 `completed=true`，再次更新影响 0 行，连续两次请求都成功返回 `already_completed=true`。[TodoRepository](src/main/java/com/example/agentloop/repository/TodoRepository.java)
+
+**怎样分别检查三个归属条件**　A、B、C 的会话 ID 各不相同，只测这三个窗口可能漏掉 SQL 缺失 `user_id` 的问题。`checksTheUserEvenWhenTheSessionIdIsIdentical` 固定 A 的会话 ID，改用 Bob 直接访问仓库，查到空列表、更新 0 行，插入时触发复合外键约束。`completesOnlyTheRequestedIdWhenTwoTitlesMatch` 在 A 添加两条同名待办，完成第二条后，第一条仍为待完成。[TodoToolTest](src/test/java/com/example/agentloop/tool/impl/TodoToolTest.java)
+
+**第 06 步验证结果**　JDK 21.0.10、Maven 3.9.16。先写测试时缺少 `TodoRepository` 和 `AgentRuntime.executeTool`，测试编译失败。补齐实现后，`mvn -o -Dtest=TodoToolTest,AgentRuntimeTest test` 通过 17 项，其中待办 5 项、运行时 12 项。`mvn -o test` 通过全部 73 项，失败、错误、跳过各 0 项。

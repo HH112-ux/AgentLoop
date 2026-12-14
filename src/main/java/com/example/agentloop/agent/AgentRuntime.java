@@ -9,6 +9,8 @@ import com.example.agentloop.repository.TraceRepository;
 import com.example.agentloop.repository.TraceRepository.Step;
 import com.example.agentloop.session.Session;
 import com.example.agentloop.session.SessionService;
+import com.example.agentloop.tool.ToolExecutor;
+import com.example.agentloop.tool.ToolResult;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -28,20 +30,33 @@ public class AgentRuntime {
     private final SessionService sessions;
     private final TraceRepository traces;
     private final TransactionTemplate transactions;
+    private final ToolExecutor tools;
 
     public AgentRuntime(LlmClient client, OutputParser parser, ContextBuilder contextBuilder,
-                        SessionService sessions, TraceRepository traces, TransactionTemplate transactions) {
+                        SessionService sessions, TraceRepository traces, TransactionTemplate transactions,
+                        ToolExecutor tools) {
         this.client = client;
         this.parser = parser;
         this.contextBuilder = contextBuilder;
         this.sessions = sessions;
         this.traces = traces;
         this.transactions = transactions;
+        this.tools = tools;
+    }
+
+    /** 独立执行一次已解析的工具请求，归属取自服务端校验过的会话。 */
+    public ToolResult executeTool(String userId, String sessionId, ToolCall call) {
+        Session session = sessions.requireOwned(userId, sessionId);
+        return tools.execute(call.toolName(), call.arguments(), newContext(session));
+    }
+
+    private static ExecutionContext newContext(Session session) {
+        return new ExecutionContext(session.userId(), session.sessionId(), UUID.randomUUID().toString());
     }
 
     public RunResult run(String userId, String sessionId, String input) {
         Session session = sessions.requireOwned(userId, sessionId);
-        ExecutionContext context = new ExecutionContext(session.userId(), session.sessionId(), UUID.randomUUID().toString());
+        ExecutionContext context = newContext(session);
         List<ChatMessage> messages = contextBuilder.build(session, input);
 
         for (int step = 1; ; step++) {

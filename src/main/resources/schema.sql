@@ -31,3 +31,15 @@ CREATE TABLE IF NOT EXISTS traces (
     PRIMARY KEY (user_id, session_id, run_id, step_number),
     FOREIGN KEY (user_id, session_id) REFERENCES sessions (user_id, session_id)
 );
+
+CREATE TABLE IF NOT EXISTS todos (
+    todo_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    FOREIGN KEY (user_id, session_id) REFERENCES sessions (user_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_todos_session
+    ON todos (user_id, session_id, todo_id);
