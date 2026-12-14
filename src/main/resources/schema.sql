@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS sessions (
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    summary_through_message_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    FOREIGN KEY (user_id, session_id) REFERENCES sessions (user_id, session_id),
+    UNIQUE (user_id, session_id, run_id, role)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_history
+    ON messages (user_id, session_id, message_id);

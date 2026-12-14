@@ -49,3 +49,55 @@
 **怎样保证旧快照可信**　`ChatMessage` 是 record，内部的 `JsonNode` 仍可修改。仅复制列表会让新旧快照共享同一节点。Fake 在记录和读取快照时都深拷贝 `metadata`。`capturesTheListAndNestedJsonAtEachCall` 将同一节点从 `126` 改成 `130`，第二次调用后清空原节点和列表。两份快照仍分别保留一条和两条消息，结果分别为 `126` 和 `130`。[FakeLlmClient.java](src/test/java/com/example/agentloop/llm/FakeLlmClient.java) · [快照测试](src/test/java/com/example/agentloop/llm/FakeLlmClientTest.java)
 
 **第 02 步验证结果**　使用 JDK 21.0.10 和 Maven 3.9.16 执行 `mvn test`、`mvn -o test`。两次均通过 34 项，失败、错误、跳过各 0 项。其中 `OutputParserTest` 31 项，`FakeLlmClientTest` 3 项。
+
+## 第 03 步 · 窗口隔离与整轮消息回滚
+
+**实际提示词**
+
+同一个人可以同时打开两个窗口，所以我把一次窗口会话定义为一个 Session。以后如果待办要跨窗口共享，我希望能单独调整它的归属范围。引入 spring-boot-starter-jdbc 和 org.xerial:sqlite-jdbc。用 application.yml 配置数据源，显式启用 schema.sql 初始化，建表脚本要支持重复启动。用 JdbcTemplate 实现 SessionRepository 和 MessageRepository，由 SessionService 负责创建 Session、校验归属、读写历史、摘要及摘要覆盖位置。服务端生成 sessionId。所有读写都按 user_id + session_id 限定范围，使用参数化 SQL。每轮消息用 run_id 关联，并提供稳定的排序依据。把保存用户输入和最终答复放进同一个短事务，用 TransactionTemplate 或由 Spring 代理调用的 @Transactional 方法实现。在 SessionServiceTest 中用 JUnit 5 的 @TempDir 创建临时 SQLite 文件。给 Alice 的 A、B 和 Bob 的 C 写入不同历史与摘要。验证同用户窗口隔离、异用户读写被拒以及重开数据库后的顺序和摘要。再让第二条消息插入失败，用新的查询确认第一条也已回滚。给我看实际执行的查询和更新语句。
+
+**AI 协助实现**　按窗口隔离的要求配置 SQLite 和可重复执行的建表脚本，编写两个 `JdbcTemplate` 仓库、`SessionService` 和集成测试。服务端生成 UUID 作为 `sessionId`。历史和摘要都以 `(user_id, session_id)` 为归属，待办的共享范围可在待办存储层独立定义。[数据源配置](src/main/resources/application.yml) · [表结构](src/main/resources/schema.sql) · [SessionService](src/main/java/com/example/agentloop/session/SessionService.java)
+
+**怎样发现查询漏掉了归属条件**　`keepsWindowsAndSummariesSeparateAcrossRestart` 给 Alice 的 A、B 和 Bob 的 C 都写入 `run-9`，再给 A 写入 `run-1`。关闭 Spring 容器，用同一临时文件重新启动后，A 仍按 `run-9 → run-1` 返回四条消息，B、C 各读到自己的两条。`run_id` 关联同一轮问答，`message_id` 决定持久化顺序。Bob 访问 A 时服务层拒绝读写。直接通过仓库向 A 写入 Bob 的消息时，SQLite 也会触发复合外键约束。[MessageRepository](src/main/java/com/example/agentloop/repository/MessageRepository.java) · [SessionServiceTest](src/test/java/com/example/agentloop/session/SessionServiceTest.java)
+
+**摘要覆盖到哪一条**　初始位置为 `0`。测试中三个窗口的第一轮答复 ID 分别为 `2`、`4`、`6`。A 的摘要只覆盖到 `2`，完整历史仍可读取。一次条件更新同时保存正文和位置，位置只能推进到该窗口中更晚的答复。`onlyAdvancesSummaryToAnAnswerInTheSameWindow` 验证用户消息、其他窗口的答复和更早的答复都会被拒绝。[SessionRepository](src/main/java/com/example/agentloop/repository/SessionRepository.java)
+
+**怎样证明第一条确实回滚了**　`rollsBackUserMessageWhenAssistantInsertFails` 先提交 `saved` 轮，再插入 `failed` 轮。测试触发器在写入 `assistant` 时检查同一轮 `user` 消息已经存在，随后执行 `RAISE(ABORT, ...)`。它只中止第二条语句。异常传出 `TransactionTemplate` 后，Spring 回滚整轮。独立连接直接查表，`failed` 为 **0 条**，`saved` 为 **2 条**。若两次插入各自提交，第一条会残留，计数断言将得到 `1`。
+
+<details>
+<summary>展开测试期间 JDBC 日志中的参数化 SQL（去重并整理缩进）</summary>
+
+```sql
+INSERT INTO sessions (user_id, session_id) VALUES (?, ?);
+
+SELECT user_id, session_id, summary, summary_through_message_id
+FROM sessions
+WHERE user_id = ? AND session_id = ?;
+
+INSERT INTO messages (user_id, session_id, run_id, role, content)
+VALUES (?, ?, ?, ?, ?);
+
+SELECT message_id, run_id, role, content
+FROM messages
+WHERE user_id = ? AND session_id = ?
+ORDER BY message_id ASC;
+
+UPDATE sessions
+SET summary = ?, summary_through_message_id = ?
+WHERE user_id = ? AND session_id = ?
+  AND summary_through_message_id < ?
+  AND EXISTS (
+      SELECT 1 FROM messages m
+      WHERE m.user_id = sessions.user_id AND m.session_id = sessions.session_id
+        AND m.message_id = ? AND m.role = 'assistant'
+  );
+
+SELECT COUNT(*) FROM messages
+WHERE user_id = ? AND session_id = ? AND run_id = ?;
+```
+
+A 的摘要更新按顺序绑定 `['A 只摘要第一轮', 2, 'Alice', A, 2, 2]`，其中 `A` 代指服务端生成的会话 UUID。
+
+</details>
+
+**第 03 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -o -Dtest=SessionServiceTest test` 通过 5 项，`mvn -o test` 通过全部 39 项，失败、错误、跳过各 0 项。
