@@ -264,3 +264,31 @@ MemoryService 在数据库事务外调用 LlmClient，使用只允许返回 fina
 **第三个工具请求执行了吗**　`findsTheRejectedThirdToolByTheRunIdInTheHttpError` 从 429 响应取 `run_id`，在 Alice 的窗口查到前两步计算结果 126、130。第三步记录 `todo` 和 `tool_limit_exceeded`，`execution` 为空，待办与消息均为 0 条。`returnsAProtocolFailureOnlyAfterTheRepairFails` 先收到缺少 `answer` 的输出，再收到坏 JSON，轨迹依次记录 `$.answer` 和 `$`，返回 502 `output_parse_failed`。模拟传输超时则只记录一步 `not_parsed`，返回 502 `model_transport_failed`。[异常映射](src/main/java/com/example/agentloop/controller/ApiExceptionHandler.java) · [轨迹查询](src/main/java/com/example/agentloop/repository/TraceRepository.java) · [HTTP 测试](src/test/java/com/example/agentloop/controller/SessionControllerTest.java)
 
 **第 10 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -o -Dtest=SessionControllerTest test` 通过 16 项，`mvn -o test` 通过全部 119 项，失败、错误、跳过各 0 项。`git diff --check` 通过。
+
+## 第 11 步 · 从 Chat Completions 请求体核对工具结果与历史来源
+
+**实际提示词**
+
+我把真实模型联调放在这里，是想先让循环、工具、记忆都有稳定的回归用例。这样接入时可以集中核对请求格式、响应转换和超时处理。
+
+用 Spring RestClient 实现兼容 Chat Completions 的 OpenAiCompatibleClient，通过 LlmClient 接口注入。用 @ConfigurationProperties 绑定环境变量 LLM_BASE_URL、LLM_MODEL 和 LLM_API_KEY，API 密钥只从环境变量读取。.env.example 只放变量名和占位值。启用真实客户端时检查必填配置，测试配置使用 FakeLlmClient。
+
+沿用第 02 步的 JSON 文本协议。ContextBuilder 负责把工具定义加入系统提示一次。客户端把整份 List<ChatMessage> 转成服务支持的消息，历史工具调用和结果编码成带明确来源的消息文本。验证第二次 HTTP 请求体里确实有计算器结果，特别检查只存在于本地 metadata 的字段能否传达给模型。客户端提取 choices[0].message.content，OutputParser 负责解析其中的 AgentOutput。配置连接与读取超时，处理非成功状态、空响应和缺字段。错误和日志只保留排错所需的信息。
+
+在 OpenAiCompatibleClientTest 中把 MockRestServiceServer 绑定到构造客户端所用的 RestClient.Builder，离线验证请求体、响应提取及错误映射。再运行已有测试。另给出一次可选的真实模型冒烟验证步骤，单独标明它的实际执行状态。
+
+**AI 协助实现**　新增 `OpenAiCompatibleClient` 及条件装配、环境变量绑定和离线测试。`LLM_ENABLED=true` 时，Spring 通过 `LlmClient` 注入兼容客户端。`chat` 在含版本路径的基础地址后追加 `/chat/completions`，每次发送一次 `stream=false` 的 POST。默认使用本地 Ollama，业务回归测试注入 `FakeLlmClient`。`ContextBuilder` 已按顺序生成系统提示和一份工具定义，兼容客户端按原顺序发送全部消息。[兼容客户端](src/main/java/com/example/agentloop/llm/OpenAiCompatibleClient.java) · [Spring 装配](src/main/java/com/example/agentloop/llm/OpenAiCompatibleClientConfiguration.java) · [本地 Ollama](src/main/java/com/example/agentloop/llm/OllamaClientConfiguration.java) · [ContextBuilder](src/main/java/com/example/agentloop/agent/ContextBuilder.java)
+
+**仅在普通属性中填写密钥能否启动**　启用时校验基础地址、模型名、密钥和正的超时时间。构建 Bearer 头前核对绑定值与系统环境变量 `LLM_API_KEY`。`ordinarySpringPropertiesCannotSupplyTheApiKey` 只给 `llm.api-key` 时启动失败，异常栈中没有占位密钥。连接与读取超时默认分别为 5 秒和 120 秒，配置测试将它们改为 750 毫秒和 8 秒并核对绑定值。关闭兼容客户端时，测试可在无密钥环境下直接注入 Fake。[配置属性](src/main/java/com/example/agentloop/llm/OpenAiCompatibleProperties.java) · [应用配置](src/main/resources/application.yml) · [环境变量示例](.env.example) · [配置测试](src/test/java/com/example/agentloop/llm/OpenAiCompatibleConfigurationTest.java)
+
+**第二次请求里的 126 来自哪里**　`OpenAiCompatibleClientTest` 在 Spring 容器中启用生产客户端，在同一个 `RestClient.Builder` 构建前绑定 `MockRestServiceServer`。`sendsTheCalculationInTheSecondRequestAndReplaysItFromSQLite` 用临时 SQLite 和真实计算器执行 `18 * 7`。A 的前两份请求分别有 3、5 条消息。第二份新增一对调用与结果，测试解析第 5 条消息的 `content`，逐项核对 `tool_name=calculator`、`result.status=success`、`result.data.value=126` 和来源。第一轮只答「算好了」。A 追问时第 3 份请求的 7 条消息中，SQLite 回放的调用与结果逐条等于前一份。B 同问时第 4 份只有两条系统消息与当前问题。这样即使系统示例中也有 126，丢失工具结果仍会导致测试失败。[请求体与双窗口测试](src/test/java/com/example/agentloop/llm/OpenAiCompatibleClientTest.java)
+
+**哪些本地字段能传达给模型**　初次测试暴露了直接发送本地 `tool` 角色和透传整份 `metadata` 的问题。JSON 文本协议没有原生 `tool_call_id`，调用由 `assistant` 携带，结果由 `user` 携带，正文的 `type` 和 `source.role` 标明原始事件类型和角色。客户端从 `metadata` 取 `run_id` 与 `step_number` 放入 `source`，同一步的调用和结果共用这两个值。`exposesOnlyTheTwoSourceFieldsFromLocalMetadata` 验证 `private_note` 留在本地，重新编码后仍保留 34 位小数。当前码点预算按本地消息正文估算，客户端追加的来源字段会增加实际发送长度。[消息转换](src/main/java/com/example/agentloop/llm/OpenAiCompatibleClient.java) · [码点估算](src/main/java/com/example/agentloop/model/ChatMessage.java)
+
+**缺少 answer 与缺少 content 分别由谁处理**　`leavesMissingAnswerForTheRuntimeToRepair` 收到合法 HTTP 响应，`content` 中的 `final` 缺少 `answer`。`OutputParser` 抛出路径为 `$.answer` 的异常，`AgentRuntime` 追加纠错消息。第二次请求返回完整 `final`，两步轨迹对应一次 `saveTurn`，历史共两条。`stopsBeforeParsingWhenContentIsNull` 将 `content` 设为 `null`，一次请求后留下 `not_parsed` 和 `model_transport_failed`，格式修正与历史写入均为零。[OutputParser](src/main/java/com/example/agentloop/agent/OutputParser.java) · [AgentRuntime](src/main/java/com/example/agentloop/agent/AgentRuntime.java) · [响应测试](src/test/java/com/example/agentloop/llm/OpenAiCompatibleClientTest.java)
+
+**网关异常如何复现**　首轮用例发现 302 被当作成功，超时也落入通用错误。改为拒绝所有非 2xx 状态并识别连接与读取超时。后续测试用一个合法响应后跟 `{}` 复现多余 JSON 被忽略，用缺失 `Content-Type` 的 UTF-8 响应复现「算好了」乱码。改为读取响应字节，由 Jackson 校验单一 JSON 值。复测覆盖 302、401、429、503、超时、I/O 异常、空响应、缺字段和两种解析边界。异常仅保留状态码或简短类别，测试检查异常消息和底层异常均未暴露密钥、请求或响应正文。[兼容客户端测试](src/test/java/com/example/agentloop/llm/OpenAiCompatibleClientTest.java)
+
+**可选真实模型冒烟**　本次未执行。自动化验证使用模拟 HTTP。可将 `LLM_BASE_URL` 指向本地 Ollama 的 `/v1`，配置模型和环境变量密钥后启用兼容客户端。通过 `POST /sessions` 创建窗口，发送「请调用 calculator 计算 18 × 7，算好后只回复‘算好了’」，用响应 `run_id` 联查 `traces` 和 `trace_details`，核对计算结果 126 和结束原因 `final`。[HTTP 入口](src/main/java/com/example/agentloop/controller/SessionController.java) · [轨迹表](src/main/resources/schema.sql)
+
+**第 11 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -o -Dtest=OpenAiCompatibleClientTest,OpenAiCompatibleConfigurationTest test` 通过 33 项，`mvn -o test` 通过全部 152 项，失败、错误、跳过各 0 项。`git diff --check` 通过。

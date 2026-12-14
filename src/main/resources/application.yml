@@ -20,6 +20,14 @@ agent:
     retained-turns: 2
     max-summary-request-code-points: 12000
     max-summary-code-points: 1200
+# 开关关闭时使用本地 Ollama。兼容服务的基础地址包含版本路径，例如 /v1。
+llm:
+  enabled: ${LLM_ENABLED:false}
+  base-url: ${LLM_BASE_URL:}
+  model: ${LLM_MODEL:}
+  api-key: ${LLM_API_KEY:}
+  connect-timeout: ${LLM_CONNECT_TIMEOUT:5s}
+  read-timeout: ${LLM_READ_TIMEOUT:120s}
 ollama:
   base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
   model: ${OLLAMA_MODEL:qwen3.5:9b-mlx}
