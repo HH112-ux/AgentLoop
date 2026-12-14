@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 @Component
@@ -38,28 +39,42 @@ public final class ToolExecutor {
     }
 
     public ToolResult execute(String toolName, JsonNode arguments, ExecutionContext context) {
+        return executeDetailed(toolName, arguments, context).result();
+    }
+
+    public ToolExecution executeDetailed(String toolName, JsonNode arguments, ExecutionContext context) {
+        long started = System.nanoTime();
         ToolRegistry.RegisteredTool registered = registry.find(toolName);
         if (registered == null) {
-            return fit(ToolResult.failure(UNKNOWN_TOOL, "没有注册名为 " + toolName + " 的工具"));
+            return rejected(started, UNKNOWN_TOOL, "没有注册名为 " + toolName + " 的工具");
         }
 
         if (arguments == null) {
-            return fit(ToolResult.failure(SCHEMA_VALIDATION_FAILED, "参数必须是 JSON 对象"));
+            return rejected(started, SCHEMA_VALIDATION_FAILED, "参数必须是 JSON 对象");
         }
         JsonNode input = arguments.deepCopy();
         Set<ValidationMessage> violations = registered.validator().validate(input);
         if (!violations.isEmpty()) {
             String message = violations.stream().map(ValidationMessage::getMessage)
                     .min(String::compareTo).orElseThrow();
-            return fit(ToolResult.failure(SCHEMA_VALIDATION_FAILED, message));
+            return rejected(started, SCHEMA_VALIDATION_FAILED, message);
         }
 
         try {
             ToolResult result = registered.tool().execute(input, context);
-            return fit(result);
+            return new ToolExecution(fit(result), true, elapsedMillis(started));
         } catch (RuntimeException exception) {
-            return ToolResult.failure(TOOL_EXECUTION_FAILED, "工具执行异常");
+            return new ToolExecution(ToolResult.failure(TOOL_EXECUTION_FAILED, "工具执行异常"),
+                    true, elapsedMillis(started));
         }
+    }
+
+    private ToolExecution rejected(long started, String code, String message) {
+        return new ToolExecution(fit(ToolResult.failure(code, message)), false, elapsedMillis(started));
+    }
+
+    private static long elapsedMillis(long started) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
     }
 
     private ToolResult fit(ToolResult result) {

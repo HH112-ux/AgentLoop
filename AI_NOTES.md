@@ -163,3 +163,34 @@ A 的摘要更新按顺序绑定 `['A 只摘要第一轮', 2, 'Alice', A, 2, 2]`
 **怎样分别检查三个归属条件**　A、B、C 的会话 ID 各不相同，只测这三个窗口可能漏掉 SQL 缺失 `user_id` 的问题。`checksTheUserEvenWhenTheSessionIdIsIdentical` 固定 A 的会话 ID，改用 Bob 直接访问仓库，查到空列表、更新 0 行，插入时触发复合外键约束。`completesOnlyTheRequestedIdWhenTwoTitlesMatch` 在 A 添加两条同名待办，完成第二条后，第一条仍为待完成。[TodoToolTest](src/test/java/com/example/agentloop/tool/impl/TodoToolTest.java)
 
 **第 06 步验证结果**　JDK 21.0.10、Maven 3.9.16。先写测试时缺少 `TodoRepository` 和 `AgentRuntime.executeTool`，测试编译失败。补齐实现后，`mvn -o -Dtest=TodoToolTest,AgentRuntimeTest test` 通过 17 项，其中待办 5 项、运行时 12 项。`mvn -o test` 通过全部 73 项，失败、错误、跳过各 0 项。
+
+## 第 07 步 · 用完最后一次工具额度后，模型怎样读到计算结果
+
+**实际提示词**
+
+我想验证一个边界。工具上限为 1 时，模型第一次就请求了计算器。计算完成后，模型还有一次机会读到结果并给出 final。请在第 04 步已有的 AgentRuntime.run 里完成整个循环，并把下面的例子写成可重复执行的 JUnit 5 测试。
+1. 进入 run 时只校验一次归属并创建一次执行上下文。把工具请求次数、格式修正次数和本轮事件保存在请求内。通过 @ConfigurationProperties 读取工具上限 N。每次循环组装输入时，只加入一份系统提示、当前工具定义、会话记忆、用户输入和按发生顺序排列的本轮事件。
+2. 用一次 LlmClient.chat 获取原始文本，由 OutputParser.parse 转成 AgentOutput。用 Java 21 的模式匹配 switch 处理两种类型。收到 FinalAnswer 就保存这一轮并返回。工具额度只在 ToolCall 分支检查。
+3. 收到 ToolCall 后，若已用完 N 次，记录拒绝原因，返回 tool_limit_exceeded。否则先计数，再交给 ToolExecutor 查找工具、校验实参、执行。未知工具、参数错误和执行异常也占一次额度，并产生带错误码的 ToolResult。分开统计收到并受理的工具请求和真正进入工具函数的次数。
+4. 成功和失败都将调用与结果按顺序成对追加到本轮事件。让模型实际收到工具名、业务参数、状态和限长后的数据或错误，再回到循环开头。每个工具只执行当前新解析到的请求。格式修正沿用第 04 步的规则，整个 run 最多修正一次。模型服务超时等传输错误单独结束并记录。
+5. 用 TraceRepository 按 user_id、session_id、run_id 和步骤序号记录轨迹。将本轮消息与工具事件通过 run_id 关联。保留工具名、必要参数、耗时、状态、限长结果、错误、简短决策说明和结束原因。写入待办后若模型调用失败，保留已提交的待办与对应轨迹，便于核实实际发生的操作。
+在 AgentRuntimeTest 里使用真实的 OutputParser、ToolRegistry、ToolExecutor 和三个工具，FakeLlmClient 只提供模型文本。逐项验证以下脚本。
+- 相同用户输入分别配两份脚本。一份直接 final，工具执行零次。另一份请求 calculator 计算 `18 * 7`，再 final「算好了」。断言两次模型调用、一次真实计算、一次保存。对比 snapshots() 中两份输入，第二份有且仅有一组对应的调用与结果，值为 126。按事件来源检查，避开 SystemPrompt.TEXT 中的示例数字。
+- N=1，计算后再次请求计算。第二次工具请求在执行前被拒绝，trace 有超限原因。再测 N=0 的直接回答。
+- N=2，search 查模拟天气，todo 新增带伞提醒，最后 final。确认第二次模型输入有天气结果，第三次有待办结果，数据库只新增一条记录。
+- 分别测试未知工具、参数错误、工具异常后恢复，以及连续错误耗尽额度。检查下一次模型输入里的结构化错误。已受理但校验失败的工具请求计数加一，实际工具执行次数为零。
+- todo 新增成功后模型给出坏 JSON，再修正为 final。验证三次模型调用、一次待办写入。再测「坏 JSON → 合法工具请求 → 坏 JSON」，确认修正次数在本次 run 内累计。
+
+运行 mvn -Dtest=AgentRuntimeTest test。用第一组计算测试给出三个实际断点，分别落在解析完成、工具返回、第二次 chat 之前。按执行顺序列出当前分支、新增消息、工具额度和下一步，指出代码在哪一行回到循环、在哪一行返回用户。
+
+**AI 协助实现**　复用 `AgentRuntime.run`、三个业务工具和现有解析协议，接通工具分发、结果回传、轨迹存取及本机 Ollama。`agent.runtime.max-tool-calls` 默认取 1，允许设置为 0。每轮校验一次归属，生成一个 `ExecutionContext`。每次请求模型时，复制本轮开始时读取的提示、工具定义、记忆和用户输入，再依次追加本轮工具事件与纠错提示。`passesWeatherThenOneTodoToTheModelInTheSameContext` 用 `same` 确认搜索和待办拿到同一上下文，三次快照分别有 3、5、7 条消息，数据库只有一条“带伞”。[AgentRuntime](src/main/java/com/example/agentloop/agent/AgentRuntime.java) · [ContextBuilder](src/main/java/com/example/agentloop/agent/ContextBuilder.java) · [配置](src/main/resources/application.yml)
+
+**怎样排除系统示例中的 126**　`letsTheModelReadTheLastCalculationAndFinish` 先在两个空窗口发送相同输入。直接返回 `final` 的脚本执行工具 0 次。初次运行计算脚本时，旧循环在 `tools_unavailable` 处结束，预期 2 份快照只得到 1 份。将额度判断放进 `ToolCall` 分支后，第二份输入保留原来的 3 条消息，新增的 `assistant` 请求含 `expression="18 * 7"`，紧随其后的 `tool` 消息中 `result.data.value` 为 126。Mockito 验证计算器执行 1 次，消息表中同一 `run_id` 下只有原问题和“算好了”。`refusesTheSecondCalculationBeforeDispatch` 将下一次输出换成请求计算 `1 + 1`，第二步保留被拒参数和 `tool_limit_exceeded`，执行次数仍为 1。[运行时测试](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
+
+**为什么受理两次，工具函数可以执行零次**　`consecutiveUnknownAndSchemaErrorsUseTwoCallsThenRejectTheNextTool` 设 N 为 2。前两次请求分别得到 `unknown_tool` 和 `schema_validation_failed`，下一次模型输入均能读到对应错误。第三次请求参数合法，额度已用完。统计结果为收到 3 次、受理 2 次、实际进入工具函数 0 次。`toolExceptionIsReturnedToTheModelAndCanRecover` 用 SQLite 触发器中断一次插入，工具返回 `tool_execution_failed`，模型重新请求后成功，执行 2 次只写入 1 条。`sendsAndStoresTheSameBoundedTodoResult` 验证超长列表在模型输入和轨迹中保留同一份带截断标记的结果，结果 JSON 长度至多 2048 个 UTF-16 代码单元。[ToolExecutor](src/main/java/com/example/agentloop/tool/ToolExecutor.java) · [ToolExecution](src/main/java/com/example/agentloop/tool/ToolExecution.java)
+
+**待办写入后，格式错误与传输失败怎样处理**　待办成功后收到坏 JSON，下一次输入只多一条格式提示，3 次模型调用只新增 1 条待办。把两次坏 JSON 分放在计算请求前后，第二次解析失败以 `output_parse_failed` 结束。`keepsCommittedTodoAndTraceWhenModelTransportFailsAfterTheTool` 在第二次模型调用入口通过独立 SQLite 连接读到待办和成功轨迹，再模拟超时。第二步记录 `not_parsed` 和 `model_transport_failed`，对话历史为空。`trace_details` 通过用户、窗口、运行 ID 和步骤序号关联原有 `traces`。待办与工具轨迹分别提交，若进程在两次提交之间中断，可能留下缺少轨迹的待办。[TraceRepository](src/main/java/com/example/agentloop/repository/TraceRepository.java) · [表结构](src/main/resources/schema.sql) · [SessionService](src/main/java/com/example/agentloop/session/SessionService.java)
+
+**本机模型与回归脚本怎样共用循环**　首次装配时 Ollama 和测试包装器同时成为 `LlmClient` 候选。为 Ollama Bean 添加 `@Fallback` 后，测试使用包装的 Fake，业务运行通过 `/api/chat` 请求本地 `qwen3.5:9b-mlx`。合并共用同一脚本的两个 Spring 测试后，在读取历史前核对归属查询次数，避免把测试查询计入本轮。用临时 SQLite 和 Spring 容器实跑“计算 18 × 7，算好后只回复‘算好了’”，第一步 `calculator` 返回 126，第二步 `final` 返回“算好了”，写入 2 条消息。模型选择可能随生成变化，分支回归由固定脚本复现。[Ollama 客户端](src/main/java/com/example/agentloop/llm/OllamaClientConfiguration.java) · [AgentRuntimeTest](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
+
+**第 07 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -Dtest=AgentRuntimeTest test` 通过 23 项，`mvn -o test` 通过全部 84 项，失败、错误、跳过各 0 项。本机 Qwen 联调独立于自动化测试。

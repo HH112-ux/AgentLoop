@@ -1,5 +1,6 @@
 package com.example.agentloop.session;
 
+import com.example.agentloop.agent.ExecutionContext;
 import com.example.agentloop.repository.MessageRepository;
 import com.example.agentloop.repository.SessionRepository;
 import org.springframework.stereotype.Service;
@@ -39,10 +40,15 @@ public class SessionService {
 
     public void saveTurn(String userId, String sessionId, String runId, String input, String answer) {
         requireOwned(userId, sessionId);
-        Assert.hasText(runId, "runId 不能为空");
+        saveTurn(new ExecutionContext(userId, sessionId, runId), input, answer);
+    }
+
+    /** Runtime 保存本轮时复用归属校验后的上下文。 */
+    public void saveTurn(ExecutionContext context, String input, String answer) {
+        Assert.hasText(context.runId(), "runId 不能为空");
         transactions.executeWithoutResult(status -> {
-            messages.insert(userId, sessionId, runId, "user", input);
-            messages.insert(userId, sessionId, runId, "assistant", answer);
+            messages.insert(context.userId(), context.sessionId(), context.runId(), "user", input);
+            messages.insert(context.userId(), context.sessionId(), context.runId(), "assistant", answer);
         });
     }
 

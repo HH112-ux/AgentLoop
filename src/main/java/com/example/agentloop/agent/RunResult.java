@@ -1,5 +1,6 @@
 package com.example.agentloop.agent;
 
-/** 成功时返回 answer，失败时返回 errorCode，两者都可用 runId 查询轨迹。 */
-public record RunResult(String runId, String answer, String errorCode) {
+/** 收到的工具请求包括超限请求，受理的请求包括校验失败，执行次数只统计进入工具函数的请求。 */
+public record RunResult(String runId, String answer, String errorCode, int receivedToolRequests,
+                        int acceptedToolRequests, int toolExecutions, int formatRepairs) {
 }

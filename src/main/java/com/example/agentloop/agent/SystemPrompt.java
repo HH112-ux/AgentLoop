@@ -6,6 +6,7 @@ public final class SystemPrompt {
     public static final String TEXT = """
             每次只返回一个 JSON 对象，按下一步动作选择以下两种格式之一。
             可用工具的名称、用途和 parameters Schema 在下一条 system 消息中。只能请求列表中的工具，tool_name 填工具名，arguments 必须符合该工具的 Schema。
+            tool_call 后的 tool_result 是已执行请求的返回数据。成功时读取 result.data，失败时读取 result.errorCode 和 result.error。已有足够信息时直接返回 final。
             {"type":"tool_call","tool_name":"calculator","arguments":{"expression":"18 * 7"},"reasoning_summary":"需要计算乘积"}
             可以直接回复时，answer 填给用户的答复字符串。
             {"type":"final","answer":"18 乘以 7 等于 126。","reasoning_summary":"已取得计算结果"}

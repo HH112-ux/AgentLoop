@@ -32,6 +32,22 @@ CREATE TABLE IF NOT EXISTS traces (
     FOREIGN KEY (user_id, session_id) REFERENCES sessions (user_id, session_id)
 );
 
+CREATE TABLE IF NOT EXISTS trace_details (
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    step_number INTEGER NOT NULL,
+    reasoning_summary TEXT NOT NULL,
+    tool_name TEXT,
+    arguments_json TEXT,
+    result_json TEXT,
+    function_entered INTEGER,
+    duration_ms INTEGER,
+    PRIMARY KEY (user_id, session_id, run_id, step_number),
+    FOREIGN KEY (user_id, session_id, run_id, step_number)
+        REFERENCES traces (user_id, session_id, run_id, step_number)
+);
+
 CREATE TABLE IF NOT EXISTS todos (
     todo_id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL,

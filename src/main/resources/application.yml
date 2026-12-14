@@ -10,3 +10,11 @@ spring:
     init:
       mode: always
       schema-locations: classpath:schema.sql
+agent:
+  runtime:
+    max-tool-calls: 1
+ollama:
+  base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
+  model: ${OLLAMA_MODEL:qwen3.5:9b-mlx}
+  connect-timeout: 5s
+  read-timeout: 120s

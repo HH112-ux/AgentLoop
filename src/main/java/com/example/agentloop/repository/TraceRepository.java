@@ -1,38 +1,93 @@
 package com.example.agentloop.repository;
 
 import com.example.agentloop.agent.ExecutionContext;
+import com.example.agentloop.model.ToolCall;
+import com.example.agentloop.tool.ToolExecution;
+import com.example.agentloop.tool.ToolResult;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 
 @Repository
 public class TraceRepository {
     private final JdbcTemplate jdbc;
+    private final ObjectMapper mapper;
+    private final ObjectReader reader;
 
-    public TraceRepository(JdbcTemplate jdbc) {
+    public TraceRepository(JdbcTemplate jdbc, ObjectMapper mapper) {
         this.jdbc = jdbc;
+        this.mapper = mapper;
+        this.reader = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     }
 
-    /** 一个步骤对应一次模型输出，只有最后一步有 endReason。 */
-    public record Step(int number, String parseStatus, String errorPath, String endReason) {
+    /** 一次 chat 对应一步。超限时保留请求，只有受理的请求才有 execution。 */
+    public record Step(int number, String parseStatus, String errorPath, String endReason,
+                       String reasoningSummary, String toolName, JsonNode arguments, ToolExecution execution) {
+        public Step(int number, String parseStatus, String errorPath, String endReason) {
+            this(number, parseStatus, errorPath, endReason, null, null, null, null);
+        }
+
+        public static Step answer(int number, String summary) {
+            return new Step(number, "ok", null, "final", summary, null, null, null);
+        }
+
+        public static Step tool(int number, ToolCall call, ToolExecution execution, String endReason) {
+            return new Step(number, "ok", null, endReason, call.reasoningSummary(),
+                    call.toolName(), call.arguments(), execution);
+        }
     }
 
+    @Transactional
     public void insert(ExecutionContext context, Step step) {
         jdbc.update("""
                 INSERT INTO traces (user_id, session_id, run_id, step_number, parse_status, error_path, end_reason)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, context.userId(), context.sessionId(), context.runId(), step.number(),
                 step.parseStatus(), step.errorPath(), step.endReason());
+        if (step.reasoningSummary() == null) {
+            return;
+        }
+        ToolExecution execution = step.execution();
+        jdbc.update("""
+                INSERT INTO trace_details (user_id, session_id, run_id, step_number, reasoning_summary,
+                                           tool_name, arguments_json, result_json, function_entered, duration_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, context.userId(), context.sessionId(), context.runId(), step.number(), step.reasoningSummary(),
+                step.toolName(), step.arguments() == null ? null : step.arguments().toString(),
+                execution == null ? null : mapper.valueToTree(execution.result()).toString(),
+                execution == null ? null : execution.functionEntered(),
+                execution == null ? null : execution.durationMillis());
     }
 
     public List<Step> findByRun(String userId, String sessionId, String runId) {
         return jdbc.query("""
-                SELECT step_number, parse_status, error_path, end_reason
-                FROM traces
+                SELECT step_number, parse_status, error_path, end_reason, reasoning_summary,
+                       tool_name, arguments_json, result_json, function_entered, duration_ms
+                FROM traces LEFT JOIN trace_details USING (user_id, session_id, run_id, step_number)
                 WHERE user_id = ? AND session_id = ? AND run_id = ?
                 ORDER BY step_number
-                """, (rs, rowNum) -> new Step(rs.getInt("step_number"), rs.getString("parse_status"),
-                rs.getString("error_path"), rs.getString("end_reason")), userId, sessionId, runId);
+                """, (rs, rowNum) -> readStep(rs), userId, sessionId, runId);
+    }
+
+    private Step readStep(ResultSet rs) throws SQLException {
+        String arguments = rs.getString("arguments_json");
+        String result = rs.getString("result_json");
+        try {
+            ToolExecution execution = result == null ? null : new ToolExecution(
+                    reader.readValue(result, ToolResult.class), rs.getBoolean("function_entered"), rs.getLong("duration_ms"));
+            return new Step(rs.getInt("step_number"), rs.getString("parse_status"), rs.getString("error_path"),
+                    rs.getString("end_reason"), rs.getString("reasoning_summary"), rs.getString("tool_name"),
+                    arguments == null ? null : reader.readTree(arguments), execution);
+        } catch (java.io.IOException error) {
+            throw new SQLException("工具轨迹 JSON 无法读取", error);
+        }
     }
 }
