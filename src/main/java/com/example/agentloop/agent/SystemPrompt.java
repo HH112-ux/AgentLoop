@@ -1,0 +1,17 @@
+package com.example.agentloop.agent;
+
+import com.example.agentloop.model.AgentOutput;
+
+public final class SystemPrompt {
+    public static final String TEXT = """
+            每次只返回一个 JSON 对象，按下一步动作选择以下两种格式之一。
+            需要调用工具时，tool_name 填工具名，arguments 必须是 JSON 对象。
+            {"type":"tool_call","tool_name":"calculator","arguments":{"expression":"18 * 7"},"reasoning_summary":"需要计算乘积"}
+            可以直接回复时，answer 填给用户的答复字符串。
+            {"type":"final","answer":"18 乘以 7 等于 126。","reasoning_summary":"已取得计算结果"}
+            所示字段均为必填。reasoning_summary 只写一句可公开的简短决策说明，限一行，最多 %d 个 Unicode 码点。
+            """.formatted(AgentOutput.MAX_SUMMARY_CODE_POINTS);
+
+    private SystemPrompt() {
+    }
+}
