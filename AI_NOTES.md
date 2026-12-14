@@ -101,3 +101,25 @@ A 的摘要更新按顺序绑定 `['A 只摘要第一轮', 2, 'Alice', A, 2, 2]`
 </details>
 
 **第 03 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -o -Dtest=SessionServiceTest test` 通过 5 项，`mvn -o test` 通过全部 39 项，失败、错误、跳过各 0 项。
+
+## 第 04 步 · 怎样证明追问读到了上一轮对话
+
+**实际提示词**
+
+我想先证明一轮普通聊天能正确保存和召回，这样后面加工具时，追问失败就更容易定位。
+在 agent 包实现 AgentRuntime.run 和 ContextBuilder，复用现有的 SystemPrompt.TEXT、ChatMessage、LlmClient.chat 和 OutputParser.parse。用构造器注入依赖，让 AgentRuntimeTest 能直接传入 FakeLlmClient。一次 run 处理用户发来的一条消息。校验 Session 归属后，用 ExecutionContext 这个 record 携带 userId、sessionId 和本次生成的 runId。按系统提示、可用工具定义、当前 Session 摘要、近期完整对话、当前输入的顺序创建本次请求的消息列表。工具列表暂时允许为空。
+先实现最短的循环。每次迭代调用一次 chat，随后调用一次 parse。收到 FinalAnswer 时，通过 SessionService 在短事务里保存用户消息和答复，返回 answer 和 runId。工具接入前收到 ToolCall 时，记录 tools_unavailable 并结束，后面再接入执行分支。
+捕获 OutputParseException，用 path() 和简短的格式提示向模型请求一次修正。保留当前消息列表和 runId，只追加纠错信息。再次解析失败时返回明确错误。用 TraceRepository 记录解析状态和结束原因。失败记录进入 trace，成功轮次进入对话历史。在 AgentRuntimeTest 覆盖直接回答、修正成功、连续两次失败、归属错误时模型调用次数为零。再测「我周五面试」接「我哪天面试」，检查 FakeLlmClient 的第二次输入快照里有上一轮消息，当前问题只出现一次。
+再通过 Spring 容器调用 AgentRuntime，在测试配置里用 LlmClient 包装 FakeLlmClient。让测试方法运行在事务外，在包装器调用 Fake 之前检查 TransactionSynchronizationManager.isActualTransactionActive() 为 false。讲解时用「缺少 answer → 修正成功」说明为什么出现两次 chat、一次历史写入。
+
+**AI 协助实现**　按上述约束编写纯对话循环、上下文组装、近期轮次查询、SQLite 轨迹表和测试。`AgentRuntime.run` 校验归属后生成 `runId`，在方法内维护 `ExecutionContext`、消息列表和步骤序号。`rejectsAnotherUserBeforeCallingTheModel` 用 Bob 访问 Alice 的窗口，断言抛出 `SessionAccessException`，Fake 快照和会话历史都为空。[AgentRuntime](src/main/java/com/example/agentloop/agent/AgentRuntime.java) · [ExecutionContext](src/main/java/com/example/agentloop/agent/ExecutionContext.java)
+
+**Fake 预设了“周五”，怎样发现历史漏传**　`recallsThePreviousTurnAndIncludesTheFollowUpExactlyOnce` 先检查 SQLite 中的“我周五面试”和“记住了。”共用第一轮 `runId`。再用同一个 Fake 构造新的 Runtime 追问。`fake.snapshots().get(1)` 必须依次包含系统提示、空工具列表、上一问、上一答和“我哪天面试”。`containsExactly` 能发现缺少上一轮、角色错位或当前问题重复。两轮保存后的四条消息按顺序分属两个 `runId`。[AgentRuntimeTest](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
+
+**近期对话怎样保留完整轮次**　`recentTurns` 按用户、窗口和 `run_id` 配对问答，从摘要覆盖位置之后取最近 10 轮，再按时间正序返回。`placesTheSummaryBeforeOnlyCompleteUncoveredTurns` 验证摘要位于工具列表和近期问答之间，已覆盖原文、另一窗口和半轮消息均被排除。`limitsHistoryByWholeTurnsInChronologicalOrder` 写入 11 轮，模型收到第 2 至 11 轮。固定上限意味着更早的信息需要由摘要提供，本步只读取已有摘要。[ContextBuilder](src/main/java/com/example/agentloop/agent/ContextBuilder.java) · [MessageRepository](src/main/java/com/example/agentloop/repository/MessageRepository.java)
+
+**一次修正会留下几条记录**　`repairsMissingAnswerOnceAndSavesOneTurn` 先返回缺少 `answer` 的 `final`。第二份快照保留原消息，只多一条带 `$.answer` 的格式提示。同一 `runId` 下有两条轨迹，第一步记录解析失败和路径，第二步记录解析成功及结束原因 `final`。历史只有一问一答。若第二次返回 `{`，结束原因为 `output_parse_failed`。若收到合法 `ToolCall`，解析状态为 `ok`，结束原因为 `tools_unavailable`。这两种失败都写入 0 条历史消息。[TraceRepository](src/main/java/com/example/agentloop/repository/TraceRepository.java) · [表结构](src/main/resources/schema.sql)
+
+**事务从哪里开始**　`springCallsTheModelOutsideTransactionsOnBothAttempts` 从 Spring 容器取得 Runtime，测试入口和两次调用 Fake 前都断言实际事务状态为 `false`。解析出 `FinalAnswer` 后，`SessionService.saveTurn` 和最终轨迹在同一短事务里提交。`rollsBackTheTurnIfTheFinalTraceCannotBeSaved` 用 SQLite 触发器中止最终轨迹插入，查询确认问答一起回滚，先前写入的 `$.answer` 轨迹仍在。[SessionService](src/main/java/com/example/agentloop/session/SessionService.java) · [事务测试](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
+
+**第 04 步验证结果**　JDK 21.0.10、Maven 3.9.16。先写测试时，`AgentRuntime`、`ContextBuilder` 等类型尚缺，测试编译失败。补齐实现后，`mvn -o -Dtest=AgentRuntimeTest test` 通过 10 项，`mvn -o test` 通过全部 49 项，失败、错误、跳过各 0 项。

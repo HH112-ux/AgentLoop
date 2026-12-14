@@ -19,3 +19,15 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_history
     ON messages (user_id, session_id, message_id);
+
+CREATE TABLE IF NOT EXISTS traces (
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    step_number INTEGER NOT NULL,
+    parse_status TEXT NOT NULL,
+    error_path TEXT,
+    end_reason TEXT,
+    PRIMARY KEY (user_id, session_id, run_id, step_number),
+    FOREIGN KEY (user_id, session_id) REFERENCES sessions (user_id, session_id)
+);
