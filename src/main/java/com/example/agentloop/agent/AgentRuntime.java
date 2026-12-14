@@ -25,6 +25,7 @@ public class AgentRuntime {
     private static final String OUTPUT_PARSE_FAILED = "output_parse_failed";
     private static final String TOOL_LIMIT_EXCEEDED = "tool_limit_exceeded";
     private static final String MODEL_TRANSPORT_FAILED = "model_transport_failed";
+    private static final String CONTEXT_TOO_LONG = "context_too_long";
 
     private final LlmClient client;
     private final OutputParser parser;
@@ -61,16 +62,19 @@ public class AgentRuntime {
     public RunResult run(String userId, String sessionId, String input) {
         Session session = sessions.requireOwned(userId, sessionId);
         ExecutionContext context = newContext(session);
-        List<ChatMessage> base = contextBuilder.build(session, input);
+        ContextBuilder.Request request = contextBuilder.start(context, session, input);
         List<ChatMessage> events = new ArrayList<>();
         Counters counts = new Counters();
 
         for (int step = 1; ; step++) {
-            List<ChatMessage> messages = new ArrayList<>(base);
-            messages.addAll(events);
+            var messages = request.build(events);
+            if (messages.isEmpty()) {
+                traces.insert(context, new Step(step, "not_parsed", null, CONTEXT_TOO_LONG));
+                return counts.result(context, null, CONTEXT_TOO_LONG);
+            }
             String raw;
             try {
-                raw = client.chat(messages);
+                raw = client.chat(messages.get());
             } catch (ModelTransportException error) {
                 traces.insert(context, new Step(step, "not_parsed", null, MODEL_TRANSPORT_FAILED));
                 return counts.result(context, null, MODEL_TRANSPORT_FAILED);
@@ -112,8 +116,9 @@ public class AgentRuntime {
                     if (execution.functionEntered()) {
                         counts.executed++;
                     }
-                    traces.insert(context, Step.tool(step, call, execution, null));
-                    events.addAll(contextBuilder.toolEvents(call, execution.result()));
+                    Step toolStep = Step.tool(step, call, execution, null);
+                    traces.insert(context, toolStep);
+                    events.addAll(contextBuilder.toolEvents(context.runId(), toolStep));
                     continue;
                 }
             }

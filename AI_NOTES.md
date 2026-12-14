@@ -194,3 +194,73 @@ A 的摘要更新按顺序绑定 `['A 只摘要第一轮', 2, 'Alice', A, 2, 2]`
 **本机模型与回归脚本怎样共用循环**　首次装配时 Ollama 和测试包装器同时成为 `LlmClient` 候选。为 Ollama Bean 添加 `@Fallback` 后，测试使用包装的 Fake，业务运行通过 `/api/chat` 请求本地 `qwen3.5:9b-mlx`。合并共用同一脚本的两个 Spring 测试后，在读取历史前核对归属查询次数，避免把测试查询计入本轮。用临时 SQLite 和 Spring 容器实跑“计算 18 × 7，算好后只回复‘算好了’”，第一步 `calculator` 返回 126，第二步 `final` 返回“算好了”，写入 2 条消息。模型选择可能随生成变化，分支回归由固定脚本复现。[Ollama 客户端](src/main/java/com/example/agentloop/llm/OllamaClientConfiguration.java) · [AgentRuntimeTest](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java)
 
 **第 07 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -Dtest=AgentRuntimeTest test` 通过 23 项，`mvn -o test` 通过全部 84 项，失败、错误、跳过各 0 项。本机 Qwen 联调独立于自动化测试。
+
+## 第 08 步 · 怎样单独验证历史工具结果召回
+
+**实际提示词**
+
+如果上一轮的最终答复恰好包含 126，单靠聊天历史也能答对下一题。我想排除这个干扰，单独验证历史工具结果的召回。
+
+让 ContextBuilder 按当前用户和 Session 读取近期已完成轮次，用 run_id 关联工具事件，按步骤序号把调用和限长后的结果放回对应轮次。历史事件从 SQLite 读取，本轮事件从请求内的列表读取。把工具返回内容作为数据放入上下文。
+
+用 JUnit 5、FakeLlmClient 和临时 SQLite 编写 ToolFollowUpTest。用给定的输入快照和数据库状态验证这段对话。
+
+1. A 请求计算 18 × 7，最终答复严格为「算好了」。
+2. 重新创建 AgentRuntime 和 FakeLlmClient，复用同一个数据库文件。A 追问「把刚才的结果加 4，记成一条以‘复核’开头的待办」。
+3. 取新 FakeLlmClient 的首次输入快照，定位上一轮 calculator 对应的结果记录，断言它恰好出现一次且值为 126。上一轮 final 和当前输入里都应没有这个数。系统提示的协议示例也可能含有 126，所以断言要检查结果字段和来源。
+4. 本轮依次调用 calculator 和 todo（action 为 add）。检查模型请求新增待办前收到的计算结果为 130，数据库里只有一条「复核 130」。
+5. 同一用户的 B 窗口查询待办，断言列表为空，模型输入里也没有 A 的历史、摘要和工具结果。
+
+做一次双窗口测试。A 用 search 查模拟天气并记下「带伞」，B 写周报并记下「提交周报」。交替回到两个窗口问「我刚才记了什么」。检查各自的模型输入、待办查询结果和 trace，确认每个窗口都能续聊且只读到自己的数据。
+
+并发测试用同一个 AgentRuntime 实例和两个独立的 Fake 脚本。将工具上限设为 1，用带超时的 CountDownLatch 让 A 在用完一次工具额度、等待最终答案时暂停。此时让 B 完成一次工具调用和回答，再恢复 A。等待放在 LlmClient 测试包装器中，避开 FakeLlmClient.chat 的同步锁。断言两个窗口各成功调用一次工具，各自的快照和 trace 只出现自己的标记。
+
+**AI 协助实现**　把近期问答查询改为返回 `run_id`，再通过同一用户和窗口条件从 `traces` 与 `trace_details` 一次读取这些轮次的工具步骤。`ContextBuilder` 按消息 ID 选择的轮次、步骤序号和回答顺序组装用户消息、工具调用、已限长的工具结果与最终答复。本轮结果仍来自请求内事件列表。工具调用和结果的 `ChatMessage.metadata` 带有本地 `run_id` 与步骤号，便于断言定位数据来源。系统提示明确工具结果是数据，并要求忽略其中可能出现的指令。[ContextBuilder](src/main/java/com/example/agentloop/agent/ContextBuilder.java) · [MessageRepository](src/main/java/com/example/agentloop/repository/MessageRepository.java) · [TraceRepository](src/main/java/com/example/agentloop/repository/TraceRepository.java)
+
+**最终答复不含 126，仍要从哪里取结果**　`recallsTheCalculatorResultExactlyOnceAfterRestart` 第一次让模型严格返回「算好了」，随后关闭 Spring 容器并在同一个 SQLite 文件上重建 Runtime 与 Fake。新快照按来源 metadata 找到上一轮 calculator 的调用和结果，断言结果字段是 `126`，与 trace 中保存的限长结果相等，并且历史 final 与当前输入均不含该值。第二轮计算得到 `130`，下一步新增 todo 的输入含有该结果，SQLite 最终只有「复核 130」。测试首次运行时在“历史工具结果应有 1 条”断言得到 0，证实只读问答历史会漏掉工具事件。[ToolFollowUpTest](src/test/java/com/example/agentloop/agent/ToolFollowUpTest.java)
+
+**交替查询窗口时怎样排除串话**　`alternatingWindowsRecallTheirOwnWeatherAndReportTodos` 先在 A 保存模拟天气与「带伞」，在 B 保存周报与「提交周报」，再交替查询各自最近记录。A 的输入、待办查询结果和 trace 只包含模拟天气及「带伞」，B 只包含自己的周报和待办。`oneRuntimeKeepsToolBudgetsAndEventsLocalWhileAWaitsForItsAnswer` 用工具上限 1，在调用 Fake 前暂停 A，让 B 用同一个 Runtime 完成一次调用并返回后再恢复 A。两个脚本各得到两份隔离快照，各自 `RunResult` 计入一个受理并执行的工具请求，trace 与待办标题均匹配自己的标记。`replaysOnlyUncoveredCompletedTurnsWithTheirOriginalBoundedResults` 还确认摘要覆盖的旧工具轮次及没有最终答复的失败轮次不会进入上下文。可恢复的除零结果和待办查询时的原始截断结果按步骤回放，即使待办随后被更新为已完成，历史结果仍保留当时的 `completed=false`。[ToolFollowUpTest](src/test/java/com/example/agentloop/agent/ToolFollowUpTest.java)
+
+**第 08 步验证结果**　JDK 21.0.10、Maven 3.9.16。先运行 `mvn -o -Dtest=ToolFollowUpTest test`，旧实现因模型首次输入中缺少历史工具结果而失败。实现召回和窗口隔离后，`mvn -o -Dtest=ToolFollowUpTest,AgentRuntimeTest test` 通过 27 项，`mvn -o test` 通过 88 项，失败、错误、跳过各 0 项。`git diff --check` 通过。
+
+## 第 09 步 · 超预算时压缩哪些轮次并保留哪些原文
+
+**实际提示词**
+
+我想把上下文预算调小，直接演示哪些旧消息进入了摘要，哪些近期消息还保留原文。第一版通过 Spring 配置预算和保留轮数，按 Unicode 码点数近似估算输入长度，说明与真实 token 数的差异。
+
+在 ContextBuilder 每次组装决策请求时检查总长度。优先保留系统提示、工具定义、当前输入、本轮必要的工具结果和最近两轮完整对话。超预算时，由 MemoryService 把更早且尚未覆盖的完整轮次和旧摘要合并，生成有长度上限的新摘要。摘要描述用户目标、已确认信息、未完成事项和有用工具结果，放在工具定义之后、近期对话之前。
+MemoryService 在数据库事务外调用 LlmClient，使用只允许返回 final 的摘要提示词。每个用户请求最多尝试一次摘要生成，单独记录调用。限制摘要请求本身的输入大小，覆盖位置只推进到实际参与压缩的最后一轮。摘要成功后在短事务中同步更新正文和覆盖位置，保留 SQLite 中的原始消息。摘要失败时沿用上一版和原位置。重新组装后仍超预算时，返回明确的上下文错误。
+在 MemoryServiceTest 中用 FakeLlmClient 控制摘要内容，覆盖预算内无需摘要、首次超限、连续两个请求分别触发压缩、摘要生成失败和两个 Session 分别压缩。检查送去压缩的旧消息范围、摘要注入顺序、近期原文、原始记录数量和覆盖位置。给出一份脱敏的压缩前后对照，标出每段的码点数。
+
+**AI 协助实现**　用 `agent.memory.context-budget-code-points`、`retained-turns`、`max-summary-request-code-points` 和 `max-summary-code-points` 配置估算预算与保留策略。每次 `AgentRuntime.run` 创建一个含历史快照及摘要尝试标记的 `ContextBuilder.Request`。`ChatMessage.contentCodePoints` 按 Java Unicode 码点统计各消息正文，实际 tokenizer 与角色编码开销不在近似值内。超预算且旧轮可压缩时，`MemoryService` 从最早尚未覆盖的完整轮次开始挑选一个连续前缀，连同之前摘要、工具调用和保存的结果发给摘要模型。摘要只接受符合协议的 `FinalAnswer`，并限长。`memory_calls` 以本次 `run_id` 单独记录输入长度、摘要长度、覆盖消息 ID 和错误码。摘要模型调用标为 `NOT_SUPPORTED`，保存摘要正文、覆盖位置和成功调用记录在同一个短事务提交。[ContextBuilder](src/main/java/com/example/agentloop/agent/ContextBuilder.java) · [MemoryService](src/main/java/com/example/agentloop/memory/MemoryService.java) · [记忆配置](src/main/java/com/example/agentloop/memory/MemoryProperties.java) · [调用记录表](src/main/resources/schema.sql)
+
+**如何排除旧轮次重复进入第二次摘要**　`consecutiveRequestsMergeThePreviousSummaryAndOnlyTheNextWholePrefix` 在同一 Session 连续触发两次压缩。第一次只发送首轮原文并覆盖到首轮答复 ID。下一次压缩输入从“此前摘要”开始，再接尚未覆盖的完整轮次。断言明确要求后续轮次的消息出现、已归档第一轮原文不出现，覆盖位置从第二轮后推进到第四轮。每个循环工具结果的增加也重新检查同一个请求预算，`newToolPairTriggersCompressionBeforeTheSecondDecision` 使第二次决策在 126 进入结果后触发压缩，并确认该 `tool` 消息仍被模型收到。[MemoryServiceTest](src/test/java/com/example/agentloop/memory/MemoryServiceTest.java)
+
+**摘要失败后下一轮从哪里恢复**　`failedSummaryKeepsBothFieldsAndRetriesFromTheSamePointNextRun` 覆盖非法 JSON、`tool_call`、超长摘要和传输超时。每种失败都保留先前摘要与覆盖 ID，分别记录 `summary_parse_failed`、`summary_not_final`、`summary_too_long` 或 `summary_transport_failed`，不写成功对话消息。下一个独立请求再次获得相同的未覆盖轮次并成功推进。`rollsBackSummaryAndCoverageTogetherWhenTheMemoryRecordCannotCommit` 用 SQLite 触发器模拟记录插入失败，正文和覆盖 ID 一起回滚，失败轨迹独立保存。`staleSummaryCannotOverwriteAnotherRequestsProgressDuringModelCall` 在模型调用期间先提交另一个摘要，旧请求通过条件更新得到 `summary_conflict`，不能覆盖新的位置。[SessionRepository](src/main/java/com/example/agentloop/repository/SessionRepository.java) · [MemoryCallRepository](src/main/java/com/example/agentloop/repository/MemoryCallRepository.java)
+
+**预算内边界、多窗口和摘要后的超限**　`includesSupplementaryCharactersAtTheExactBudgetWithoutCompression` 用 `𠮷` 填满精确码点预算，说明 Java 的 UTF-16 `String.length()` 不适合该预算；等于上限时不摘要。`windowsWithMatchingRunIdsCompressIndependentlyAndRespectConfiguredRetention` 给两个窗口使用相同的示例运行 ID，分别检查它们得到自己的摘要与覆盖位置。若最近轮、当前输入或本轮结果仍超限，Runtime 返回 `context_too_long`，不再生成第二份摘要或发起下一次决策；`aSecondOverflowAfterAToolStopsBeforeAnotherSummaryOrDecision`、`successfulSummaryThatStillExceedsTheBudgetStopsBeforeTheDecision` 和 `formatCorrectionCountsTowardsTheBudgetAndStaysInTheDecision` 分别覆盖后续工具事件、压缩后仍超限及格式纠错消息的长度。[AgentRuntime](src/main/java/com/example/agentloop/agent/AgentRuntime.java) · [MemoryServiceTest](src/test/java/com/example/agentloop/memory/MemoryServiceTest.java)
+
+**脱敏的码点对照**　`compressesOldToolResultsAndKeepsTwoRecentTurns` 将决策预算设为 1,950。压缩前总长 1,971。系统提示 570，工具定义 1,073，首轮完整消息（包括工具请求和 `126` 结果）275，第二轮 29，第三轮 9，第四轮 10，当前输入 5。摘要压缩前两轮并生成 26 码点摘要后，系统和工具 1,643、摘要 26、近期两轮 19、当前输入 5，总长 1,693。摘要模型请求长 518 码点。测试核对模型快照和数据库里的长度、消息范围与摘要覆盖 ID。[压缩对照测试](src/test/java/com/example/agentloop/memory/MemoryServiceTest.java)
+
+**第 09 步验证结果**　JDK 21.0.10、Maven 3.9.16。`JAVA_HOME='/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home' mvn -o -Dtest=MemoryServiceTest test` 通过 15 项，失败、错误、跳过各 0 项。`JAVA_HOME='/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home' mvn -o -Dtest=MemoryServiceTest,AgentRuntimeTest,ToolFollowUpTest,SessionServiceTest test` 通过 47 项，`JAVA_HOME='/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home' mvn -o test` 通过全部 103 项，失败、错误、跳过各 0 项。`git diff --check` 通过。
+
+## 第 10 步 · 从 HTTP 入口验证窗口归属与工具追问
+
+**实际提示词**
+
+我希望从 HTTP 入口也能复现双窗口场景。Controller 负责请求校验、获取用户身份和响应映射，AgentRuntime 负责决定下一次模型调用或工具执行。
+
+用 @RestController 实现 SessionController，提供 POST /sessions、POST /sessions/{sessionId}/messages、GET /sessions/{sessionId}/messages。请求和响应 DTO 用 record 表示。创建时返回 session_id，发送成功时返回 answer 和可用于定位 trace 的 run_id。明确 Jackson 的字段映射。引入 spring-boot-starter-validation，用 @Valid 和 @NotBlank 校验消息。通过 @RestControllerAdvice 为无效输入、无权访问、会话不存在、协议失败和工具超限映射 HTTP 状态和错误码。通过可替换的 CurrentUserProvider 获取 userId。若尚未接入登录系统，演示环境由服务端配置固定用户，测试中用替代实现切换 Alice 和 Bob。写明身份来源假设。消息正文只接收业务输入。创建 Session 时绑定当前用户。访问已有 Session 时先校验归属，再读取上下文或调用模型。在 SessionControllerTest 中用 @SpringBootTest、@AutoConfigureMockMvc、FakeLlmClient 和临时 SQLite 跑通创建、聊天、追问和读取历史。保留真实的 AgentRuntime 和存储层。验证双窗口隔离、异用户读写、无效输入和超限。输入或归属校验失败时，模型调用次数和新增消息数都应为零。工具超限时，用响应里的 run_id 查到对应失败轨迹。
+
+**AI 协助实现**　`SessionController` 创建窗口时返回 201 和 `session_id`。发送消息时把服务端用户 ID、路径中的窗口 ID 和正文中的 `message` 交给 `AgentRuntime.run`，成功返回 200、`answer` 和 `run_id`。读取历史时调用 `SessionService.history`，按保存顺序返回每条消息的 `role`、`content` 和 `run_id`。MockMvc 测试在 Spring 容器中使用真实工具与临时 SQLite，模型包装器在每次调用入口检查事务状态为 `false`。[SessionController](src/main/java/com/example/agentloop/controller/SessionController.java) · [SessionControllerTest](src/test/java/com/example/agentloop/controller/SessionControllerTest.java)
+
+**谁确认当前用户**　演示环境所有请求共用 `agent.demo-user-id`，默认 `demo-user`，服务端可用 `AGENT_DEMO_USER_ID` 覆盖。接入登录后，认证层确认身份，`CurrentUserProvider` 从当前请求的认证结果取用户 ID。初次装配时演示和测试两个实现同时匹配，改用 `@Fallback` 后测试实现优先。`bindsEachSessionToTheProviderAndRejectsBothForeignReadsAndWrites` 切换到 Bob 后，即使请求头携带 Alice，读写 Alice 的窗口均返回 403 `session_forbidden`。`requireOwned` 先按用户和窗口查找，未命中时只查询窗口是否存在，缺失返回 404 `session_not_found`。区分这两种状态会让调用者知道该窗口 ID 是否存在。[演示身份配置](src/main/java/com/example/agentloop/controller/DemoIdentityConfiguration.java) · [应用配置](src/main/resources/application.yml) · [SessionService](src/main/java/com/example/agentloop/session/SessionService.java) · [SessionRepository](src/main/java/com/example/agentloop/repository/SessionRepository.java)
+
+**哪些无效输入会进入模型**　最初的参数化测试中，Jackson 把数字和布尔值转成了字符串，另有三条含 `user_id`、`session_id` 或 `role` 的请求因额外字段被忽略而进入 Fake。`SendMessageRequest.fromJson` 改为先检查唯一字段 `message` 的原始类型，再由 `@Valid` 和 `@NotBlank` 校验空白。错误 DTO 显式映射 `error_code`。`rejectsInvalidBodiesBeforeCallingTheModelOrWritingMessages` 的 10 种输入均返回 400 `invalid_input`。输入和归属校验失败的测试都检查 Fake 快照为空，SQLite 消息数增量为 0。[请求 DTO](src/main/java/com/example/agentloop/controller/SessionController.java) · [异常映射](src/main/java/com/example/agentloop/controller/ApiExceptionHandler.java)
+
+**如何从 HTTP 响应追到 126**　`followsUpOnTheToolResultInAAndReadsAnEmptyTodoListInB` 将测试上限设为 2。A 第一轮只回复「算好了」。最初批量转换快照时泛型推断导致编译失败，改为直接检查 `ChatMessage`，只解析匹配的工具结果。第 3 份快照按 `tool` 角色、首轮响应的 `run_id` 和步骤号 1 定位到唯一一条计算器结果，值为 126。第 4 份含本轮计算结果 130，第 5 份含新增待办「复核 130」。B 首次输入只有两条系统消息和当前问题，查询结果为 `items=[]`。GET 返回 A 的 4 条消息和 B 的 2 条消息，逐条核对角色、原文与运行 ID。[双窗口测试](src/test/java/com/example/agentloop/controller/SessionControllerTest.java)
+
+**第三个工具请求执行了吗**　`findsTheRejectedThirdToolByTheRunIdInTheHttpError` 从 429 响应取 `run_id`，在 Alice 的窗口查到前两步计算结果 126、130。第三步记录 `todo` 和 `tool_limit_exceeded`，`execution` 为空，待办与消息均为 0 条。`returnsAProtocolFailureOnlyAfterTheRepairFails` 先收到缺少 `answer` 的输出，再收到坏 JSON，轨迹依次记录 `$.answer` 和 `$`，返回 502 `output_parse_failed`。模拟传输超时则只记录一步 `not_parsed`，返回 502 `model_transport_failed`。[异常映射](src/main/java/com/example/agentloop/controller/ApiExceptionHandler.java) · [轨迹查询](src/main/java/com/example/agentloop/repository/TraceRepository.java) · [HTTP 测试](src/test/java/com/example/agentloop/controller/SessionControllerTest.java)
+
+**第 10 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -o -Dtest=SessionControllerTest test` 通过 16 项，`mvn -o test` 通过全部 119 项，失败、错误、跳过各 0 项。`git diff --check` 通过。

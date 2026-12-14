@@ -11,8 +11,15 @@ spring:
       mode: always
       schema-locations: classpath:schema.sql
 agent:
+  # 演示环境的所有 HTTP 请求共用这个固定用户。接入登录后通过 CurrentUserProvider 读取认证身份。
+  demo-user-id: ${AGENT_DEMO_USER_ID:demo-user}
   runtime:
     max-tool-calls: 1
+  memory:
+    context-budget-code-points: 16000
+    retained-turns: 2
+    max-summary-request-code-points: 12000
+    max-summary-code-points: 1200
 ollama:
   base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
   model: ${OLLAMA_MODEL:qwen3.5:9b-mlx}

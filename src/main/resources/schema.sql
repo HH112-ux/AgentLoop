@@ -48,6 +48,20 @@ CREATE TABLE IF NOT EXISTS trace_details (
         REFERENCES traces (user_id, session_id, run_id, step_number)
 );
 
+CREATE TABLE IF NOT EXISTS memory_calls (
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    input_code_points INTEGER NOT NULL,
+    summary_code_points INTEGER NOT NULL,
+    covered_through_message_id INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('success', 'error')),
+    error_code TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, session_id, run_id),
+    FOREIGN KEY (user_id, session_id) REFERENCES sessions (user_id, session_id)
+);
+
 CREATE TABLE IF NOT EXISTS todos (
     todo_id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL,

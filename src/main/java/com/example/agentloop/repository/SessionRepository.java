@@ -28,17 +28,24 @@ public class SessionRepository {
                 userId, sessionId).stream().findFirst();
     }
 
-    public int advanceSummary(String userId, String sessionId, String summary, long throughMessageId) {
+    public boolean exists(String sessionId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM sessions WHERE session_id = ?)
+                """, Boolean.class, sessionId));
+    }
+
+    public int advanceSummary(Session previous, String summary, long throughMessageId) {
         return jdbc.update("""
                 UPDATE sessions
                 SET summary = ?, summary_through_message_id = ?
                 WHERE user_id = ? AND session_id = ?
-                  AND summary_through_message_id < ?
+                  AND summary_through_message_id = ? AND summary_through_message_id < ?
                   AND EXISTS (
                       SELECT 1 FROM messages m
                       WHERE m.user_id = sessions.user_id AND m.session_id = sessions.session_id
                         AND m.message_id = ? AND m.role = 'assistant'
                   )
-                """, summary, throughMessageId, userId, sessionId, throughMessageId, throughMessageId);
+                """, summary, throughMessageId, previous.userId(), previous.sessionId(),
+                previous.summaryThroughMessageId(), throughMessageId, throughMessageId);
     }
 }

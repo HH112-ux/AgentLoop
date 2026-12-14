@@ -573,7 +573,7 @@ class AgentRuntimeTest {
     }
 
     @Test
-    void limitsHistoryByWholeTurnsInChronologicalOrder() {
+    void keepsAllElevenUncoveredTurnsInChronologicalOrderWhenTheyFit() {
         for (int i = 1; i <= 11; i++) {
             sessions.saveTurn("Alice", sessionId, "run-" + i, "问题" + i, "答复" + i);
         }
@@ -581,11 +581,11 @@ class AgentRuntimeTest {
         runtime(fake).run("Alice", sessionId, "继续");
 
         List<ChatMessage> request = fake.snapshots().getFirst();
-        assertThat(request).hasSize(23).startsWith(SYSTEM, toolDefinitionsMessage())
+        assertThat(request).hasSize(25).startsWith(SYSTEM, toolDefinitionsMessage())
                 .endsWith(new ChatMessage("user", "继续"));
-        for (int i = 2; i <= 11; i++) {
-            assertThat(request.get(2 * i - 2)).isEqualTo(new ChatMessage("user", "问题" + i));
-            assertThat(request.get(2 * i - 1)).isEqualTo(new ChatMessage("assistant", "答复" + i));
+        for (int i = 1; i <= 11; i++) {
+            assertThat(request.get(2 * i)).isEqualTo(new ChatMessage("user", "问题" + i));
+            assertThat(request.get(2 * i + 1)).isEqualTo(new ChatMessage("assistant", "答复" + i));
         }
     }
 

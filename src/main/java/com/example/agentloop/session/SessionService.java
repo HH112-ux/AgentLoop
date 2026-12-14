@@ -30,7 +30,12 @@ public class SessionService {
     }
 
     public Session requireOwned(String userId, String sessionId) {
-        return sessions.find(userId, sessionId).orElseThrow(SessionAccessException::new);
+        return sessions.find(userId, sessionId).orElseThrow(() -> {
+            if (sessions.exists(sessionId)) {
+                return new SessionAccessException();
+            }
+            return new SessionNotFoundException();
+        });
     }
 
     public List<StoredMessage> history(String userId, String sessionId) {
@@ -53,9 +58,13 @@ public class SessionService {
     }
 
     public void updateSummary(String userId, String sessionId, String summary, long throughMessageId) {
-        requireOwned(userId, sessionId);
-        if (sessions.advanceSummary(userId, sessionId, summary, throughMessageId) != 1) {
+        if (!advanceSummary(requireOwned(userId, sessionId), summary, throughMessageId)) {
             throw new IllegalArgumentException("摘要覆盖位置必须推进到当前会话中更晚的答复");
         }
+    }
+
+    /** 生成摘要期间可能有另一个请求推进了同一窗口的覆盖位置。 */
+    public boolean advanceSummary(Session previous, String summary, long throughMessageId) {
+        return sessions.advanceSummary(previous, summary, throughMessageId) == 1;
     }
 }

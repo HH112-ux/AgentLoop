@@ -2,6 +2,7 @@ package com.example.agentloop.repository;
 
 import com.example.agentloop.agent.ExecutionContext;
 import com.example.agentloop.model.ToolCall;
+import com.example.agentloop.session.Session;
 import com.example.agentloop.tool.ToolExecution;
 import com.example.agentloop.tool.ToolResult;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -9,21 +10,34 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 @Repository
 public class TraceRepository {
+    private static final String SELECT_STEPS = """
+            SELECT run_id, step_number, parse_status, error_path, end_reason, reasoning_summary,
+                   tool_name, arguments_json, result_json, function_entered, duration_ms
+            FROM traces LEFT JOIN trace_details USING (user_id, session_id, run_id, step_number)
+            WHERE user_id = :user AND session_id = :session
+            """;
+
     private final JdbcTemplate jdbc;
+    private final NamedParameterJdbcTemplate queries;
     private final ObjectMapper mapper;
     private final ObjectReader reader;
 
     public TraceRepository(JdbcTemplate jdbc, ObjectMapper mapper) {
         this.jdbc = jdbc;
+        this.queries = new NamedParameterJdbcTemplate(jdbc);
         this.mapper = mapper;
         this.reader = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     }
@@ -68,13 +82,23 @@ public class TraceRepository {
     }
 
     public List<Step> findByRun(String userId, String sessionId, String runId) {
-        return jdbc.query("""
-                SELECT step_number, parse_status, error_path, end_reason, reasoning_summary,
-                       tool_name, arguments_json, result_json, function_entered, duration_ms
-                FROM traces LEFT JOIN trace_details USING (user_id, session_id, run_id, step_number)
-                WHERE user_id = ? AND session_id = ? AND run_id = ?
-                ORDER BY step_number
-                """, (rs, rowNum) -> readStep(rs), userId, sessionId, runId);
+        return queries.query(SELECT_STEPS + "AND run_id = :run ORDER BY step_number",
+                Map.of("user", userId, "session", sessionId, "run", runId), (rs, rowNum) -> readStep(rs));
+    }
+
+    /** 一次取回近期各轮中有结果的工具步骤，包括已回传给模型的工具错误。 */
+    public Map<String, List<Step>> toolStepsByRun(Session session, List<String> runIds) {
+        if (runIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, List<Step>> steps = new HashMap<>();
+        queries.query(SELECT_STEPS + """
+                AND run_id IN (:runs) AND tool_name IS NOT NULL AND result_json IS NOT NULL
+                ORDER BY run_id, step_number
+                """, Map.of("user", session.userId(), "session", session.sessionId(), "runs", runIds), rs -> {
+            steps.computeIfAbsent(rs.getString("run_id"), id -> new ArrayList<>()).add(readStep(rs));
+        });
+        return steps;
     }
 
     private Step readStep(ResultSet rs) throws SQLException {
