@@ -39,6 +39,7 @@ public class ApiExceptionHandler {
         String runId = exception.runId();
         return switch (code) {
             case "tool_limit_exceeded" -> response(HttpStatus.TOO_MANY_REQUESTS, code, "本轮工具调用次数已达上限", runId);
+            case "step_limit_exceeded" -> response(HttpStatus.TOO_MANY_REQUESTS, code, "本轮模型决策次数已达上限", runId);
             case "output_parse_failed" -> response(HttpStatus.BAD_GATEWAY, code, "模型修正后仍未返回有效格式", runId);
             case "model_transport_failed" -> response(HttpStatus.BAD_GATEWAY, code, "模型服务请求失败", runId);
             case "context_too_long" -> response(HttpStatus.UNPROCESSABLE_ENTITY, code, "本轮上下文超出预算", runId);

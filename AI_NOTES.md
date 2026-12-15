@@ -292,3 +292,25 @@ MemoryService 在数据库事务外调用 LlmClient，使用只允许返回 fina
 **可选真实模型冒烟**　本次未执行。自动化验证使用模拟 HTTP。可将 `LLM_BASE_URL` 指向本地 Ollama 的 `/v1`，配置模型和环境变量密钥后启用兼容客户端。通过 `POST /sessions` 创建窗口，发送「请调用 calculator 计算 18 × 7，算好后只回复‘算好了’」，用响应 `run_id` 联查 `traces` 和 `trace_details`，核对计算结果 126 和结束原因 `final`。[HTTP 入口](src/main/java/com/example/agentloop/controller/SessionController.java) · [轨迹表](src/main/resources/schema.sql)
 
 **第 11 步验证结果**　JDK 21.0.10、Maven 3.9.16。`mvn -o -Dtest=OpenAiCompatibleClientTest,OpenAiCompatibleConfigurationTest test` 通过 33 项，`mvn -o test` 通过全部 152 项，失败、错误、跳过各 0 项。`git diff --check` 通过。
+
+## 第 12 步 · 默认配置能否查天气、记待办并在重启后续聊
+
+**实际提示词**
+
+README（运行方式、系统设计、memory 的召回时机与放置方式说明）补全
+
+题目节选：用户 A 开了窗口 1：让 Agent 查天气记待办。用户 A 开了窗口 2：让 Agent 写周报记待办。这两个窗口应该是独立的session，用户A可以随时接着窗口1/2和继续聊，彼此不会影响。最大轮次限制。
+
+核对是否完成完整
+
+你直接告诉我怎么完成我自己去完成
+
+你来完成吧
+
+**为什么原来的测试全过，默认启动却会失败**　原双窗口用例把工具上限设为 2。用同一组模拟模型响应通过 HTTP 发起「查上海周五的模拟天气，并记下带伞」，原默认上限 1 只允许执行 `search`。第二步 `todo` 被拒绝，返回 429 `tool_limit_exceeded`，数据库有 0 条待办。上限调到 2 后返回 200，写入 1 条「带伞」和 2 条问答消息。现在 `alternatingWindowsRecallTheirOwnWeatherAndReportTodos` 使用应用默认配置，检查窗口 A 的 `search → todo → final`、窗口 B 的 `todo → final` 和两个窗口各自的追问结果。[双窗口测试](src/test/java/com/example/agentloop/agent/ToolFollowUpTest.java)
+
+**AI 协助实现**　沿用本地设置的 3 次工具额度，修正 `max-stepts` 的拼写，给 `AgentRuntimeProperties` 增加正整数 `maxSteps` 并在主循环组装上下文前检查。每条用户消息默认允许 5 次模型决策，包含格式修正后的重试。`stopsBeforeTheThirdDecisionEvenWithToolBudgetLeft` 设置工具额度 3、决策上限 2，断言两次实际工具执行、两次模型调用，第 3 步只记录 `step_limit_exceeded`。`acceptsAnAnswerOnTheLastStepAfterATool` 验证第 2 步返回 `final` 可以保存完整问答。HTTP 测试用计算、格式错误、再次计算耗尽 3 步，通过 429 响应的 `run_id` 查到第 4 步为 `not_parsed`。[配置](src/main/resources/application.yml) · [主循环](src/main/java/com/example/agentloop/agent/AgentRuntime.java) · [边界测试](src/test/java/com/example/agentloop/agent/AgentRuntimeTest.java) · [HTTP 测试](src/test/java/com/example/agentloop/controller/SessionControllerTest.java)
+
+**真实模型会怎样续聊**　使用本机 Ollama 的 `qwen3.5:9b-mlx`、临时 SQLite 文件和默认运行额度，通过 HTTP 交替向两个窗口发送 6 条消息。A 依次调用 `search` 和 `todo`，B 写周报并调用 `todo`，两个窗口分别查到「带伞」和「提交周报」。B 有一次将「本周」复述成「上周」。重启应用后复用原来的两个 `session_id` 各追问一次，A 答出上海和带伞，B 答出本周完成接口联调和提交周报。8 次发消息均返回 200，每个窗口有 8 条历史消息和 1 条待办。天气来自本地模拟资料。[运行与记忆说明](README.md)
+
+**第 12 步验证结果**　JDK 21.0.10、Maven 3.9.16。先写边界用例时 `maxSteps()` 和双参数构造器尚缺，测试编译失败。实现后 `mvn -o -Dtest=AgentRuntimeTest,ToolFollowUpTest,SessionControllerTest test` 通过 48 项。`mvn -Dtest=AgentRuntimeTest,ToolFollowUpTest test` 通过 31 项，`mvn test` 与 `mvn -o test` 各通过 157 项，失败、错误、跳过各 0 项。

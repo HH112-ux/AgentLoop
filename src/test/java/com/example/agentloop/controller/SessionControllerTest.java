@@ -38,7 +38,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(properties = "agent.runtime.max-tool-calls=2")
+@SpringBootTest(properties = {"agent.runtime.max-tool-calls=2", "agent.runtime.max-steps=3"})
 @AutoConfigureMockMvc
 @DirtiesContext
 class SessionControllerTest {
@@ -200,6 +200,19 @@ class SessionControllerTest {
         assertThat(steps.getLast().toolName()).isEqualTo("todo");
         assertThat(steps.getLast().execution()).isNull();
         assertThat(todos.list("Alice", a)).isEmpty();
+    }
+
+    @Test
+    void countsTheFormatRetryTowardsTheStepLimitAndReturnsTheRunId() throws Exception {
+        String a = createSession();
+        FakeLlmClient fake = new FakeLlmClient(CALCULATE, "{", PLUS_FOUR, answer("完成"));
+        clients.model = fake;
+
+        String run = failedRun(a, "计算后加四", 429, "step_limit_exceeded");
+        assertThat(fake.snapshots()).hasSize(3);
+        List<Step> steps = traces.findByRun("Alice", a, run);
+        assertThat(steps).extracting(Step::parseStatus).containsExactly("ok", "error", "ok", "not_parsed");
+        assertThat(steps.getLast()).isEqualTo(new Step(4, "not_parsed", null, "step_limit_exceeded"));
     }
 
     @Test

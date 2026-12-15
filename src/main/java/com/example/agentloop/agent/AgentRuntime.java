@@ -24,6 +24,7 @@ import java.util.UUID;
 public class AgentRuntime {
     private static final String OUTPUT_PARSE_FAILED = "output_parse_failed";
     private static final String TOOL_LIMIT_EXCEEDED = "tool_limit_exceeded";
+    private static final String STEP_LIMIT_EXCEEDED = "step_limit_exceeded";
     private static final String MODEL_TRANSPORT_FAILED = "model_transport_failed";
     private static final String CONTEXT_TOO_LONG = "context_too_long";
 
@@ -67,6 +68,10 @@ public class AgentRuntime {
         Counters counts = new Counters();
 
         for (int step = 1; ; step++) {
+            if (step > properties.maxSteps()) {
+                traces.insert(context, new Step(step, "not_parsed", null, STEP_LIMIT_EXCEEDED));
+                return counts.result(context, null, STEP_LIMIT_EXCEEDED);
+            }
             var messages = request.build(events);
             if (messages.isEmpty()) {
                 traces.insert(context, new Step(step, "not_parsed", null, CONTEXT_TOO_LONG));

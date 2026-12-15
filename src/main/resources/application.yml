@@ -14,12 +14,12 @@ agent:
   # 演示环境的所有 HTTP 请求共用这个固定用户。接入登录后通过 CurrentUserProvider 读取认证身份。
   demo-user-id: ${AGENT_DEMO_USER_ID:demo-user}
   runtime:
-    max-tool-calls: 1
-  memory:
-    context-budget-code-points: 16000
-    retained-turns: 2
-    max-summary-request-code-points: 12000
-    max-summary-code-points: 1200
+    max-tool-calls: 3
+    max-steps: 5
+  memory: { context-budget-code-points: 16000,
+            retained-turns: 2,
+            max-summary-request-code-points: 12000,
+            max-summary-code-points: 1200 }
 # 开关关闭时使用本地 Ollama。兼容服务的基础地址包含版本路径，例如 /v1。
 llm:
   enabled: ${LLM_ENABLED:false}

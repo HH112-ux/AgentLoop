@@ -42,7 +42,7 @@ public class TraceRepository {
         this.reader = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     }
 
-    /** 一次 chat 对应一步。超限时保留请求，只有受理的请求才有 execution。 */
+    /** 每步记录一次决策或调用前的终止原因。只有受理的工具请求才有 execution。 */
     public record Step(int number, String parseStatus, String errorPath, String endReason,
                        String reasoningSummary, String toolName, JsonNode arguments, ToolExecution execution) {
         public Step(int number, String parseStatus, String errorPath, String endReason) {

@@ -123,8 +123,50 @@ class AgentRuntimeTest {
     }
 
     private AgentRuntime runtime(LlmClient client, int maxToolCalls) {
+        return runtime(client, maxToolCalls, properties.maxSteps());
+    }
+
+    private AgentRuntime runtime(LlmClient client, int maxToolCalls, int maxSteps) {
         return new AgentRuntime(client, parser, contextBuilder, sessions, traces, transactions, toolExecutor,
-                new AgentRuntimeProperties(maxToolCalls));
+                new AgentRuntimeProperties(maxToolCalls, maxSteps));
+    }
+
+    @Test
+    void rejectsANonPositiveStepLimit() {
+        assertThrows(IllegalArgumentException.class, () -> new AgentRuntimeProperties(3, 0));
+        assertThrows(IllegalArgumentException.class, () -> new AgentRuntimeProperties(3, -1));
+    }
+
+    @Test
+    void stopsBeforeTheThirdDecisionEvenWithToolBudgetLeft() {
+        FakeLlmClient fake = new FakeLlmClient(CALCULATE, CALCULATE, DONE);
+        RunResult result = runtime(fake, 3, 2).run("Alice", sessionId, CALCULATION);
+
+        assertThat(result.errorCode()).isEqualTo("step_limit_exceeded");
+        assertThat(fake.snapshots()).hasSize(2);
+        assertThat(result.toolExecutions()).isEqualTo(2);
+        assertThat(trace(result)).hasSize(3).last().isEqualTo(new Step(3, "not_parsed", null, "step_limit_exceeded"));
+        assertThat(sessions.history("Alice", sessionId)).isEmpty();
+    }
+
+    @Test
+    void acceptsAnAnswerOnTheLastStepAfterATool() {
+        FakeLlmClient fake = new FakeLlmClient(CALCULATE, DONE);
+        RunResult result = runtime(fake, 3, 2).run("Alice", sessionId, CALCULATION);
+
+        assertThat(fake.snapshots()).hasSize(2);
+        assertThat(result.answer()).isEqualTo("算好了");
+        assertThat(trace(result)).extracting(Step::endReason).containsExactly(null, "final");
+        assertThat(sessions.history("Alice", sessionId)).hasSize(2);
+    }
+
+    @Test
+    void acceptsADirectAnswerWithOneStep() {
+        FakeLlmClient fake = new FakeLlmClient(ACK);
+        RunResult result = runtime(fake, 3, 1).run("Alice", sessionId, INTERVIEW.content());
+
+        assertThat(fake.snapshots()).hasSize(1);
+        assertSavedTurn(result);
     }
 
     @Test

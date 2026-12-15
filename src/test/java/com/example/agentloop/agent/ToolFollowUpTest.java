@@ -21,6 +21,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -47,13 +48,19 @@ class ToolFollowUpTest {
     private ObjectMapper mapper;
 
     private AgentRuntime start(LlmClient client, int limit) {
+        return start(client, "--agent.runtime.max-tool-calls=" + limit);
+    }
+
+    private AgentRuntime start(LlmClient client, String... options) {
+        List<String> args = new ArrayList<>(List.of(options));
+        args.add("--spring.datasource.url=jdbc:sqlite:" + directory.resolve("follow-up.db"));
+        args.add("--logging.level.root=WARN");
         context = new SpringApplicationBuilder(AgentLoopApplication.class)
                 .web(WebApplicationType.NONE)
                 .bannerMode(Banner.Mode.OFF)
                 .logStartupInfo(false)
                 .initializers(ctx -> ctx.getBeanFactory().registerSingleton("testLlmClient", client))
-                .run("--spring.datasource.url=jdbc:sqlite:" + directory.resolve("follow-up.db"),
-                        "--agent.runtime.max-tool-calls=" + limit, "--logging.level.root=WARN");
+                .run(args.toArray(String[]::new));
         sessions = context.getBean(SessionService.class);
         traces = context.getBean(TraceRepository.class);
         todos = context.getBean(TodoRepository.class);
@@ -127,7 +134,8 @@ class ToolFollowUpTest {
                 add("提交周报"), answer(report),
                 LIST, answer("带伞"),
                 LIST, answer("提交周报"));
-        AgentRuntime runtime = start(fake, 2);
+        AgentRuntime runtime = start(fake);
+        assertThat(context.getBean(AgentRuntimeProperties.class)).isEqualTo(new AgentRuntimeProperties(3, 5));
         String a = sessions.createSession(USER);
         String b = sessions.createSession(USER);
         String question = "我刚才记了什么";
