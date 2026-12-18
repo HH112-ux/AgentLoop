@@ -19,7 +19,7 @@
     <properties>
         <java.version>21</java.version>
         <sqlite-jdbc.version>3.53.2.1</sqlite-jdbc.version>
-        <networknt-json-schema.version>1.5.6</networknt-json-schema.version>
+        <networknt-json-schema.version>3.0.9</networknt-json-schema.version>
     </properties>
 
     <dependencies>
