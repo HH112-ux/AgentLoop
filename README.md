@@ -1,5 +1,10 @@
 # Little Agent
 
+[![CI](https://github.com/HH112-ux/little-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/HH112-ux/little-agent/actions/workflows/ci.yml)
+[![Java 21](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
+[![Spring Boot 3.5](https://img.shields.io/badge/Spring%20Boot-3.5-6DB33F.svg)](https://spring.io/projects/spring-boot)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 一个用 Java 21、Spring Boot 和 SQLite 实现的最小可用 Agent。用户通过 HTTP 创建会话、发送消息，模型可以直接回答，也可以调用计算器、检索本地资料、管理待办。每个会话独立保存对话、工具结果和摘要。
 
 假设用户让 Agent 算 `18 × 7`，要求只回复「算好了」。下一轮用户说「把刚才的结果加 4，记成一条待办」。Agent 如何拿到 `126`？下面的示例可以复现这两轮对话，并检查 `126` 在第二轮模型输入中的位置。
